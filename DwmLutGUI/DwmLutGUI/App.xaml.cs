@@ -1,6 +1,5 @@
 using System;
 using System.Windows;
-using System.Windows.Input;
 using System.Windows.Threading;
 
 namespace DwmLutGUI
@@ -10,7 +9,9 @@ namespace DwmLutGUI
     
     public partial class App
     {
-        public static KeyboardListener KListener = new KeyboardListener();
+        public static KeyboardListener KListener;
+        internal SingleInstance Instance { get; private set; }
+        public ThemeSettings Appearance { get; } = new ThemeSettings();
 
         protected override void OnStartup(StartupEventArgs e)
         {
@@ -19,7 +20,20 @@ namespace DwmLutGUI
 
             try
             {
+                Instance = new SingleInstance("DwmLutGUI");
+                var launch = Instance.StartOrForward(e.Args);
+                if (launch != InstanceLaunch.Primary)
+                {
+                    if (launch == InstanceLaunch.AlreadyRunning)
+                        MessageBox.Show("DwmLutGUI is already running in this Windows session.",
+                            "Single instance guard", MessageBoxButton.OK, MessageBoxImage.Information);
+                    Shutdown(launch == InstanceLaunch.Failed ? 1 : 0);
+                    return;
+                }
+
+                KListener = new KeyboardListener();
                 base.OnStartup(e);
+                StartupUri = new Uri("MainWindow.xaml", UriKind.Relative);
             }
             catch (Exception ex)
             {
@@ -55,7 +69,15 @@ namespace DwmLutGUI
 
         private void App_OnExit(object sender, ExitEventArgs e)
         {
-            KListener.Dispose();
+            try
+            {
+                Appearance.Shutdown();
+                KListener?.Dispose();
+            }
+            finally
+            {
+                Instance?.Dispose();
+            }
         }
     }
 }

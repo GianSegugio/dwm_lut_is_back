@@ -5,7 +5,8 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:DwmLutGUI"
         mc:Ignorable="d"
-        Title="DwmLutGUI" Height="420" Width="960" MinHeight="320" MinWidth="840">
+        Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource ForegroundBrush}"
+        Title="DwmLutGUI" Height="480" Width="960" MinHeight="350" MinWidth="840">
     <Window.DataContext>
         <local:MainViewModel />
     </Window.DataContext>
@@ -14,10 +15,6 @@
 
         <!-- One row definition set, shared by the label column and every monitor column, so the
              transposed table lines up without a DataGrid. -->
-        <!-- Alternating row tint: a few percent of white over the #121212 background, so the light
-             band lifts just slightly and the dark band stays exactly as the base surface. -->
-        <SolidColorBrush x:Key="RowStripeBrush" Color="#FFFFFF" Opacity="0.05" />
-
         <Style x:Key="RowLabel" TargetType="TextBlock">
             <Setter Property="TextAlignment" Value="Right" />
             <Setter Property="VerticalAlignment" Value="Center" />
@@ -43,77 +40,87 @@
         </Style>
     </Window.Resources>
 
-    <DockPanel Background="{StaticResource BackgroundBrush}">
+    <DockPanel Background="{DynamicResource BackgroundBrush}">
         <StatusBar DockPanel.Dock="Bottom">
             <TextBlock Text="{Binding ActiveText, StringFormat=Status: {0}}"
-                       ToolTip="Active when a LUT and/or the HDR gamma fix is in effect; Inactive when neither is. &quot;(changed)&quot; means a LUT was reassigned and Apply will re-apply it." />
+                       ToolTip="Shows whether each correction is active. If the LUT is marked (changed), choose Apply to use the new LUT selection." />
         </StatusBar>
 
-        <DockPanel Margin="6" Background="{StaticResource BackgroundBrush}">
+        <DockPanel Margin="6" Background="{DynamicResource BackgroundBrush}">
 
-            <!-- Bottom bar: hotkey on the left, LUT + gamma actions on the right -->
             <Grid DockPanel.Dock="Bottom" Margin="0,6,0,0">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Bottom">
-                    <Button Content="About" Width="75" Click="AboutButton_Click"
-                            ToolTip="Version, credits and project links." />
-                    <TextBlock Text="Hotkey:" VerticalAlignment="Center" Margin="12,0,6,0"
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal"
+                            HorizontalAlignment="Left" Margin="0,0,12,6">
+                    <TextBlock x:Name="HotkeyLabel" Text="LUT toggle hotkey:" VerticalAlignment="Center" Margin="0,0,6,0"
                                ToolTip="Global key that applies or disables all LUTs, from anywhere." />
                     <ComboBox x:Name="ToggleKeyCombo" SelectedItem="{Binding ToggleKey}" MinWidth="110"
                               VerticalAlignment="Center"
-                              ToolTip="Global key that applies or disables all LUTs" />
-                    <!-- Same 12px lead-in and 6px trailing gap as the "Hotkey:" label, so both
-                         label/control pairs are spaced identically. No fixed width: that would push
-                         the text off a constant left edge, and matching the lead-in matters more than
-                         the ~6px the button shifts when the label flips between the two states. -->
-                    <TextBlock Text="{Binding AutostartLabel}" VerticalAlignment="Center"
-                               ToolTip="Whether DwmLut is registered to start automatically at logon."
-                               Margin="12,0,6,0" />
-                    <Button Content="{Binding AutostartButtonText}" MinWidth="80"
-                            IsEnabled="{Binding CanToggleAutostart}" Click="AutostartToggle_Click"
-                            ToolTip="Start DwmLut automatically at logon (a scheduled task running with the privileges the injector needs, so no UAC prompt each time). Changing this needs administrator rights." />
+                              ToolTip="Global key that applies or disables all LUTs, from anywhere." />
                 </StackPanel>
-                <Grid HorizontalAlignment="Right">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" Text="LUT:"
+                           VerticalAlignment="Center" TextAlignment="Right" Margin="0,0,6,6"
+                           ToolTip="Apply or disable the per-monitor 3D LUTs." />
+                <Button Grid.Row="0" Grid.Column="3" Content="Apply" Width="75" Margin="0,0,6,6"
+                        IsEnabled="{Binding CanApplyLut}" Click="Apply_Click"
+                        ToolTip="Apply or re-apply the assigned LUTs. Choose Apply after changing a LUT selection." />
+                <Button Grid.Row="0" Grid.Column="4" Content="Disable" Width="75" Margin="0,0,0,6"
+                        IsEnabled="{Binding CanDisableLut}" Click="Disable_Click"
+                        ToolTip="Unload from DWM and stop applying LUTs." />
 
-                    <TextBlock Grid.Row="0" Grid.Column="0" Text="{Binding GammaFixLabel}"
-                               ToolTip="Replaces the piecewise sRGB curve Windows uses to map SDR content into the HDR space with a pure gamma curve. Shows a countdown while a DWM restart settles."
-                               VerticalAlignment="Center" TextAlignment="Right" Margin="0,0,6,6" />
-                    <ComboBox Grid.Row="0" Grid.Column="1" x:Name="GammaValueCombo" Width="60" Margin="0,0,6,6"
-                              VerticalAlignment="Center"
-                              ToolTip="Target gamma the piecewise sRGB curve is replaced with. 2.2 = PC/sRGB nominal, 2.4 = BT.1886 (dark room), 2.6 = DCI. If the fix is already on, switch it Off and On again for a new value to take effect." />
-                    <Button Grid.Row="0" Grid.Column="2" Content="On" Width="75"
-                            Margin="0,0,6,6" IsEnabled="{Binding CanEnableGammaFix}" Click="GammaFixOn_Click"
-                            ToolTip="Patch DWM's SDR-to-HDR conversion so SDR content is decoded with the selected pure gamma curve instead of the piecewise sRGB curve, fixing washed-out SDR content in HDR mode. Native HDR content is unaffected. This RESTARTS DWM (brief black flash) because the shaders must be patched before DWM creates them." />
-                    <Button Grid.Row="0" Grid.Column="3" Content="Off" Width="75" Margin="0,0,0,6"
-                            IsEnabled="{Binding CanDisableGammaFix}" Click="GammaFixOff_Click"
-                            ToolTip="Restore Windows' stock piecewise sRGB curve for SDR content. Also restarts DWM." />
+                <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal"
+                            HorizontalAlignment="Left" Margin="0,0,12,6"
+                            DataContext="{Binding Appearance, Source={x:Static Application.Current}}">
+                    <TextBlock x:Name="ThemeLabel" Text="Theme:" VerticalAlignment="Center"
+                               MinWidth="{Binding ActualWidth, ElementName=HotkeyLabel}" Margin="0,0,6,0"
+                               ToolTip="GUI's theme. Choose from Reflect OS, Dark, Light." />
+                    <ComboBox ItemsSource="{Binding Modes}" SelectedItem="{Binding SelectedMode, Mode=TwoWay}"
+                              MinWidth="110" VerticalAlignment="Center"
+                              AutomationProperties.LabeledBy="{Binding ElementName=ThemeLabel}"
+                              ToolTip="Reflect OS follows the Windows app color setting." />
+                </StackPanel>
+                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding GammaFixLabel}"
+                           VerticalAlignment="Center" TextAlignment="Right" TextWrapping="Wrap" Margin="0,0,6,6"
+                           ToolTip="Select the target gamma for SDR content shown in HDR mode." />
+                <ComboBox Grid.Row="1" Grid.Column="2" Width="60" Margin="0,0,6,6" VerticalAlignment="Center"
+                          ItemsSource="{Binding GammaFixValues}" SelectedItem="{Binding SelectedGammaValue}"
+                          ToolTip="Target gamma for the HDR correction. Your selection is saved for the next sign-in." />
+                <Button Grid.Row="1" Grid.Column="3" Content="On" Width="75" Margin="0,0,6,6"
+                        IsEnabled="{Binding CanEnableGammaFix}" Click="GammaFixOn_Click"
+                        ToolTip="Turn on HDR gamma correction using the selected target. This restarts Desktop Window Manager and can briefly blank the screen." />
+                <Button Grid.Row="1" Grid.Column="4" Content="Off" Width="75" Margin="0,0,0,6"
+                        IsEnabled="{Binding CanDisableGammaFix}" Click="GammaFixOff_Click"
+                        ToolTip="Turn off HDR gamma correction. This restarts Desktop Window Manager and can briefly blank the screen." />
 
-                    <TextBlock Grid.Row="1" Grid.Column="1" Text="LUT:" VerticalAlignment="Center"
-                               ToolTip="Apply or disable the per-monitor 3D LUTs."
-                               TextAlignment="Right" Margin="0,0,6,0" />
-                    <Button Grid.Row="1" Grid.Column="2" IsEnabled="{Binding CanApplyLut}" Content="Apply"
-                            Width="75" Margin="0,0,6,0" Click="Apply_Click"
-                            ToolTip="Inject into DWM and apply the assigned LUTs. Also re-applies after a LUT is changed, which is what the &quot;Active (changed)&quot; status prompts." />
-                    <Button Grid.Row="1" Grid.Column="3" Content="Disable" Width="75"
-                            IsEnabled="{Binding CanDisableLut}" Click="Disable_Click"
-                            ToolTip="Unload from DWM and stop applying LUTs. Does not affect the HDR gamma fix, which has its own Off button." />
+                <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding AutostartLabel}"
+                           VerticalAlignment="Center" TextAlignment="Right" Margin="0,0,6,6"
+                           ToolTip="Shows whether the assigned LUTs will be applied at Windows sign-in." />
+                <Button Grid.Row="2" Grid.Column="3" Grid.ColumnSpan="2" Content="{Binding AutostartButtonText}"
+                        IsEnabled="{Binding CanToggleAutostart}" Click="AutostartToggle_Click" Margin="0,0,0,6"
+                        ToolTip="Turn LUT application at Windows sign-in on or off." />
 
-                    <CheckBox Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="4" HorizontalAlignment="Right"
-                              Margin="0,4,0,0" Content="Enable HDR gamma fix automatically at startup"
-                              IsChecked="{Binding GammaFixAutoEnabled}"
-                              IsEnabled="{Binding CanToggleGammaFixAuto}"
-                              ToolTip="When ticked, the gamma fix is turned on as soon as DwmLutGUI starts, using the gamma value selected here. That costs one brief DWM restart (black flash) per launch that has to patch - at logon that is the ~1 second of black. A launch that finds the patch already live skips it, and turning the fix Off by hand keeps it off until the next launch. Saved in config.xml." />
-                </Grid>
+                <Button Grid.Row="3" Grid.Column="0" Content="About" Width="75"
+                        HorizontalAlignment="Left" Click="AboutButton_Click"
+                        ToolTip="Version, credits and project links." />
+                <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding HdrAutostartLabel}"
+                           VerticalAlignment="Center" TextAlignment="Right" Margin="0,0,6,0"
+                           ToolTip="Shows whether the HDR gamma fix will be turned on at Windows sign-in." />
+                <Button Grid.Row="3" Grid.Column="3" Grid.ColumnSpan="2" Content="{Binding HdrAutostartButtonText}"
+                        IsEnabled="{Binding CanToggleAutostart}" Click="HdrAutostartToggle_Click"
+                        ToolTip="Turn HDR gamma fix at sign-in on or off." />
             </Grid>
 
             <!-- Transposed monitor table: properties are rows, monitors are columns. Each column is
@@ -135,10 +142,10 @@
                             <RowDefinition Height="Auto" SharedSizeGroup="R9" />
                         </Grid.RowDefinitions>
 
-                        <Border Grid.Row="1" Background="{StaticResource RowStripeBrush}" />
-                        <Border Grid.Row="3" Background="{StaticResource RowStripeBrush}" />
-                        <Border Grid.Row="5" Background="{StaticResource RowStripeBrush}" />
-                        <Border Grid.Row="8" Grid.RowSpan="2" Background="{StaticResource RowStripeBrush}" />
+                        <Border Grid.Row="1" Background="{DynamicResource RowStripeBrush}" />
+                        <Border Grid.Row="3" Background="{DynamicResource RowStripeBrush}" />
+                        <Border Grid.Row="5" Background="{DynamicResource RowStripeBrush}" />
+                        <Border Grid.Row="8" Grid.RowSpan="2" Background="{DynamicResource RowStripeBrush}" />
 
                         <TextBlock Grid.Row="0" Text="Monitor"   Style="{StaticResource RowLabel}" FontWeight="Bold"
                                    ToolTip="The display's name as reported by Windows. Hover a monitor's name for its full device path." />
@@ -168,7 +175,7 @@
                         </ItemsControl.ItemsPanel>
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border BorderBrush="#40808080" BorderThickness="1,0,0,0">
+                                <Border BorderBrush="{DynamicResource ColumnDividerBrush}" BorderThickness="1,0,0,0">
                                     <Grid Width="231">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto" SharedSizeGroup="R0" />
@@ -184,10 +191,10 @@
                                         </Grid.RowDefinitions>
 
 
-                                        <Border Grid.Row="1" Background="{StaticResource RowStripeBrush}" />
-                                        <Border Grid.Row="3" Background="{StaticResource RowStripeBrush}" />
-                                        <Border Grid.Row="5" Background="{StaticResource RowStripeBrush}" />
-                                        <Border Grid.Row="8" Grid.RowSpan="2" Background="{StaticResource RowStripeBrush}" />
+                                        <Border Grid.Row="1" Background="{DynamicResource RowStripeBrush}" />
+                                        <Border Grid.Row="3" Background="{DynamicResource RowStripeBrush}" />
+                                        <Border Grid.Row="5" Background="{DynamicResource RowStripeBrush}" />
+                                        <Border Grid.Row="8" Grid.RowSpan="2" Background="{DynamicResource RowStripeBrush}" />
 
                                         <TextBlock Grid.Row="0" Text="{Binding Name}" FontWeight="Bold"
                                                    Margin="8,0,8,0" TextTrimming="CharacterEllipsis"

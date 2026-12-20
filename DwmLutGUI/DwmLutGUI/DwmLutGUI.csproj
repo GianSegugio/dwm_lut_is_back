@@ -66,10 +66,12 @@
     <StartupObject>DwmLutGUI.App</StartupObject>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="Microsoft.CSharp" />
     <Reference Include="System" />
     <Reference Include="System.Core" />
     <Reference Include="System.Data" />
     <Reference Include="System.Drawing" />
+    <Reference Include="System.Runtime.Serialization" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
     <Reference Include="System.Xaml">
@@ -88,7 +90,14 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </ApplicationDefinition>
+    <Compile Include="DesktopReadyDelay.cs" />
     <Compile Include="SingleInstance.cs" />
+    <Compile Include="StartupTask.cs" />
+    <Compile Include="GuiConfig.cs" />
+    <Compile Include="SharedFileLock.cs" />
+    <Compile Include="ThemeSettings.cs" />
+    <Page Include="Themes\Dark.xaml" />
+    <Page Include="Themes\Light.xaml" />
     <Page Include="AboutWindow.xaml" />
     <Page Include="MainWindow.xaml">
       <Generator>MSBuild:Compile</Generator>

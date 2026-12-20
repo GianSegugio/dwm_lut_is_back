@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using System.Windows.Input;
 using System.Xml;
 using System.Xml.Linq;
+using Microsoft.Win32;
 
 namespace DwmLutGUI
 {
@@ -17,29 +18,10 @@ namespace DwmLutGUI
         public event PropertyChangedEventHandler PropertyChanged;
 
         private string _activeText;
-        private bool _isActive;
-        private Key _toggleKey;
+        private bool? _lutStatus;
+        private bool? _gammaStatus;
+        private Key _toggleKey = Key.None;
         private bool _autostartAsked;
-
-        // --- Startup gamma-fix automation ---
-        // Persisted in config.xml as gamma_fix_auto and default OFF, so upgrading never starts
-        // patching DWM behind the user's back. The gamma value itself is persisted too, so a launch
-        // re-applies whatever was selected last.
-        private bool _gammaFixAuto;
-        // Set for the rest of the session when the user turns the fix OFF by hand - the watcher must
-        // not immediately fight that choice by patching it back in.
-        private bool _gammaAutoSuspended;
-        // Consecutive fresh readings of a definitively unpatched DWM, required before the watcher
-        // acts: a read taken while DWM is still coming up can look unpatched, and restarting DWM on
-        // that basis would turn one lost patch into a restart loop.
-        private int _gammaAutoInactiveReads;
-        private int _gammaAutoFailedAttempts;
-        private DateTime _gammaAutoRetryAfterUtc = DateTime.MinValue;
-        private const int GammaAutoConfirmReads = 2;
-        private const int GammaAutoMaxFailedAttempts = 3;
-        private const int GammaAutoRetryBackoffMs = 60000;
-
-        private readonly string _configPath;
 
         private bool _configChanged;
         private XElement _lastConfig;
@@ -47,17 +29,26 @@ namespace DwmLutGUI
 
         public MainViewModel()
         {
+            LoadGammaTarget();
             UpdateActiveStatus();
             var dispatcherTimer = new System.Windows.Threading.DispatcherTimer();
             dispatcherTimer.Tick += DispatcherTimer_Tick;
             dispatcherTimer.Interval = new TimeSpan(0, 0, 1);
             dispatcherTimer.Start();
 
-            _configPath = AppDomain.CurrentDomain.BaseDirectory + "config.xml";
+            var config = GuiConfig.Read();
+            if (config != null)
+            {
+                if (Enum.TryParse((string)config.Attribute("lut_toggle"), out Key key) &&
+                    Enum.IsDefined(typeof(Key), key))
+                    _toggleKey = key;
+                var asked = ((string)config.Attribute("autostart_asked"))?.Trim();
+                _autostartAsked = asked == "1" || string.Equals(asked, "true", StringComparison.OrdinalIgnoreCase);
+            }
 
             _allMonitors = new List<MonitorData>();
             Monitors = new ObservableCollection<MonitorData>();
-            UpdateMonitors();
+            UpdateMonitors(config);
 
             CanApply = !Injector.NoDebug;
             MonitorData.StaticPropertyChanged += MonitorDataOnStaticPropertyChanged;
@@ -97,51 +88,52 @@ namespace DwmLutGUI
 
         private void SaveConfig()
         {
-            if (_allMonitors.Count == 0)
-                return;
-
             try
             {
-                var xElem = new XElement("monitors",
-                    new XAttribute("lut_toggle", _toggleKey),
-                    new XAttribute("autostart_asked", _autostartAsked),
-                    // Persisted so a launch knows both whether to patch and with which exponent.
-                    new XAttribute("gamma_fix_value",
-                        Injector.GammaFixValue.ToString("0.0", CultureInfo.InvariantCulture)),
-                    new XAttribute("gamma_fix_auto", _gammaFixAuto),
-                    _allMonitors
-                        // an entry with no usable identity can never be matched back and would only
-                        // serve to poison the writer; drop it defensively.
-                        .Where(x => !string.IsNullOrEmpty(x.DevicePath) || !string.IsNullOrEmpty(x.Name))
-                        .Select(x =>
-                            new XElement("monitor",
-                                // Coalesce EVERY value: XAttribute(name, null) throws
-                                // "ArgumentNullException: Value cannot be null. Parameter name: value".
-                                new XAttribute("path", x.DevicePath ?? ""),
-                                new XAttribute("name", x.Name ?? "???"),
-                                x.SdrLutPath != null ? new XAttribute("sdr_lut", x.SdrLutPath) : null,
-                                x.HdrLutPath != null ? new XAttribute("hdr_lut", x.HdrLutPath) : null,
-                                x.SdrLuts != null
-                                    ? new XElement("sdr_luts",
-                                        x.SdrLuts.Where(s => !string.IsNullOrEmpty(s))
-                                                 .Select(s => new XElement("sdr_lut", s)))
-                                    : null,
-                                x.HdrLuts != null
-                                    ? new XElement("hdr_luts",
-                                        x.HdrLuts.Where(s => !string.IsNullOrEmpty(s))
-                                                 .Select(s => new XElement("hdr_lut", s)))
-                                    : null)));
+                var xElem = GuiConfig.Update(root =>
+                {
+                    // Display enumeration can be unavailable while a preference is being saved.
+                    if (_allMonitors.Count != 0)
+                    {
+                        root.Descendants("monitor").Remove();
+                        root.Add(_allMonitors
+                            .Where(x => !string.IsNullOrEmpty(x.DevicePath) || !string.IsNullOrEmpty(x.Name))
+                            .Select(x =>
+                                new XElement("monitor",
+                                    // Coalesce EVERY value: XAttribute(name, null) throws
+                                    // "ArgumentNullException: Value cannot be null. Parameter name: value".
+                                    new XAttribute("path", x.DevicePath ?? ""),
+                                    new XAttribute("name", x.Name ?? "???"),
+                                    x.SdrLutPath != null ? new XAttribute("sdr_lut", x.SdrLutPath) : null,
+                                    x.HdrLutPath != null ? new XAttribute("hdr_lut", x.HdrLutPath) : null,
+                                    x.SdrLuts != null
+                                        ? new XElement("sdr_luts",
+                                            x.SdrLuts.Where(s => !string.IsNullOrEmpty(s))
+                                                     .Select(s => new XElement("sdr_lut", s)))
+                                        : null,
+                                    x.HdrLuts != null
+                                        ? new XElement("hdr_luts",
+                                            x.HdrLuts.Where(s => !string.IsNullOrEmpty(s))
+                                                     .Select(s => new XElement("hdr_lut", s)))
+                                        : null)));
+                    }
 
-                xElem.Save(_configPath);
+                    root.SetAttributeValue("lut_toggle", _toggleKey);
+                    root.SetAttributeValue("autostart_asked", _autostartAsked);
+                    if (root.Attribute(GuiConfig.ThemeAttribute) == null)
+                        root.SetAttributeValue(GuiConfig.ThemeAttribute, ((App)System.Windows.Application.Current).Appearance.SelectedMode);
+                    return true;
+                });
 
+                // Appearance is independent of the snapshot used to compare active LUT settings.
+                xElem.Attribute(GuiConfig.ThemeAttribute)?.Remove();
                 _lastConfig = xElem;
                 UpdateConfigChanged();
                 UpdateActiveStatus();
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Persisting config must never take down the UI. A failed save is non-fatal;
-                // the in-memory selection already applied.
+                GuiDiag.LogError("Save config.xml", ex);
             }
         }
 
@@ -157,29 +149,67 @@ namespace DwmLutGUI
             get => _toggleKey;
         }
 
-        private bool _autostartEnabled;
-
-        /// <summary>
-        /// Whether the autostart scheduled task currently exists. Set from the real task state rather
-        /// than remembered, so the control still tells the truth if the task is removed elsewhere
-        /// (Task Scheduler, an uninstall, a different machine profile).
-        /// </summary>
-        public bool AutostartEnabled
+        private StartupActions? _startupSelection;
+        internal StartupActions? StartupSelection
         {
-            get => _autostartEnabled;
+            get => _startupSelection;
             set
             {
-                if (_autostartEnabled == value) return;
-                _autostartEnabled = value;
-                OnPropertyChanged(nameof(AutostartEnabled));
+                if (_startupSelection == value) return;
+                _startupSelection = value;
                 OnPropertyChanged(nameof(AutostartLabel));
                 OnPropertyChanged(nameof(AutostartButtonText));
+                OnPropertyChanged(nameof(HdrAutostartLabel));
+                OnPropertyChanged(nameof(HdrAutostartButtonText));
             }
         }
 
-        public string AutostartLabel => _autostartEnabled ? "Autostart (enabled):" : "Autostart (disabled):";
+        private string StartupState(StartupActions action) => !_startupSelection.HasValue
+            ? "unavailable" : (_startupSelection.Value.HasFlag(action) ? "enabled" : "disabled");
+        private string StartupButton(StartupActions action) => !_startupSelection.HasValue
+            ? "Retry" : (_startupSelection.Value.HasFlag(action) ? "Turn off" : "Turn on");
+        public string AutostartLabel => "LUT apply on startup (" + StartupState(StartupActions.Lut) + "):";
+        public string HdrAutostartLabel => "HDR gamma fix on startup (" + StartupState(StartupActions.HdrRequest) + "):";
+        public string AutostartButtonText => StartupButton(StartupActions.Lut);
+        public string HdrAutostartButtonText => StartupButton(StartupActions.HdrRequest);
 
-        public string AutostartButtonText => _autostartEnabled ? "Turn off" : "Turn on";
+        private string _hdrStartupSummary;
+
+        /// <returns>True when HDR gamma was observed active and the startup request completed without an error.</returns>
+        internal bool HandleHdrStartupRequest(Func<bool> desktopStillReady)
+        {
+            var target = SelectedGammaValue.ToString("0.0", CultureInfo.InvariantCulture);
+            bool Report(string outcome, bool confirmed = false)
+            {
+                _hdrStartupSummary = $"sign-in target {target}, {outcome}";
+                UpdateStatusText();
+                return confirmed;
+            }
+
+            try
+            {
+                if (!CanApply) return Report("unavailable");
+                if (IsBusy || GammaFixCoolingDown) return Report("skipped while busy or settling");
+                // Take a fresh observation before deciding whether any change is necessary.
+                UpdateActiveStatus(true);
+                if (!desktopStillReady()) return false;
+                if (!_gammaStatus.HasValue) return Report("gamma status unknown");
+                if (!_lutStatus.HasValue) return Report("LUT status unknown");
+                if (GammaFixActive) return Report("already active", true);
+                if (IsActive) return Report("skipped to preserve the active LUT");
+                // Use the observation just checked against the unlocked desktop.
+                if (!ApplyGammaFixChange(enable: true)) return Report("failed");
+
+                // The change already refreshed live status. Only a confirmed result permits follow-up work.
+                if (!_gammaStatus.HasValue) return Report("unverified");
+                return GammaFixActive ? Report("active", true) : Report("still inactive");
+            }
+            catch (Exception ex)
+            {
+                GuiDiag.LogError("HDR startup", ex);
+                return Report("failed");
+            }
+        }
 
         public bool AutostartAsked
         {
@@ -193,47 +223,7 @@ namespace DwmLutGUI
             get => _autostartAsked;
         }
 
-        /// <summary>
-        /// When set, the fix is enabled as soon as DwmLutGUI starts, using the gamma value selected
-        /// last. Persisted in config.xml and OFF by default so an upgrade changes nothing until the
-        /// user opts in. Each launch that actually has to patch costs one DWM restart (brief black
-        /// flash); a launch that finds the patch still live in DWM skips it.
-        /// </summary>
-        public bool GammaFixAutoEnabled
-        {
-            get => _gammaFixAuto;
-            set
-            {
-                if (_gammaFixAuto == value) return;
-                _gammaFixAuto = value;
-
-                // Switching it on is also an instruction to keep the fix alive from this point on,
-                // overriding a manual Off from earlier in the session and clearing any failure count.
-                if (value)
-                {
-                    _gammaAutoSuspended = false;
-                    _gammaAutoInactiveReads = 0;
-                    _gammaAutoFailedAttempts = 0;
-                    _gammaAutoRetryAfterUtc = DateTime.MinValue;
-                }
-
-                OnPropertyChanged();
-                SaveConfig();
-                GuiDiag.Auto("option set to " + value + " (persisted)");
-            }
-        }
-
-        public bool IsActive
-        {
-            set
-            {
-                if (value == _isActive) return;
-                _isActive = value;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(CanDisableLut));
-            }
-            get => _isActive;
-        }
+        public bool IsActive => _lutStatus == true;
 
         /// <summary>
         /// Static capability: this process holds the privilege needed to inject and patch at all.
@@ -254,15 +244,15 @@ namespace DwmLutGUI
 
         /// <summary>
         /// Apply stays available while a LUT is active: it doubles as "re-apply", which is what the
-        /// "Active (changed)" status prompts after a LUT is picked from a dropdown.
+        /// "(changed)" status prompts after a LUT is picked from a dropdown.
         /// </summary>
         public bool CanApplyLut => CanApply && !IsBusy;
+
+        internal bool CanApplyStartupLut => CanApplyLut && _lutStatus == false;
 
         public bool CanDisableLut => IsActive && !IsBusy;
 
         public bool CanToggleAutostart => !IsBusy;
-
-        public bool CanToggleGammaFixAuto => !IsBusy;
 
         /// <summary>Set around an autostart change so the other controls gate on it.</summary>
         public bool AutostartOpInProgress
@@ -282,15 +272,13 @@ namespace DwmLutGUI
             OnPropertyChanged(nameof(CanApplyLut));
             OnPropertyChanged(nameof(CanDisableLut));
             OnPropertyChanged(nameof(CanToggleAutostart));
-            OnPropertyChanged(nameof(CanToggleGammaFixAuto));
             OnPropertyChanged(nameof(CanEnableGammaFix));
             OnPropertyChanged(nameof(CanDisableGammaFix));
         }
 
         /// <summary>
-        /// SDR-in-HDR gamma fix: patches DWM's SDR-to-scRGB shaders to a pure 2.2 curve.
-        /// Independent of the LUT - this corrects how SDR content is mapped into the HDR space,
-        /// the LUT corrects the display. Native HDR content is unaffected.
+        /// Requested state of the SDR-in-HDR correction for the selected target gamma.
+        /// GammaFixActive reports the last observed live state.
         /// </summary>
         public bool GammaFixEnabled
         {
@@ -303,8 +291,6 @@ namespace DwmLutGUI
             }
         }
 
-        private bool _gammaFixActive;
-
         // Set while we are deliberately restarting DWM, so the resulting display-settings events
         // are ignored instead of triggering a spurious re-inject.
         private bool _suppressDisplayEvents;
@@ -313,18 +299,7 @@ namespace DwmLutGUI
         /// Whether the patch is actually live in DWM right now. Read back out of DWM's memory
         /// rather than remembered, so it stays correct across GUI restarts.
         /// </summary>
-        public bool GammaFixActive
-        {
-            get => _gammaFixActive;
-            private set
-            {
-                if (_gammaFixActive == value) return;
-                _gammaFixActive = value;
-                OnPropertyChanged(nameof(GammaFixActive));
-                OnPropertyChanged(nameof(CanEnableGammaFix));
-                OnPropertyChanged(nameof(CanDisableGammaFix));
-            }
-        }
+        public bool GammaFixActive => _gammaStatus == true;
 
         // True while a gamma operation is running, so a second click cannot start another one.
         private bool _gammaOpInProgress;
@@ -339,32 +314,46 @@ namespace DwmLutGUI
         /// <summary>Gamma values offered by the dropdown next to the On/Off buttons.</summary>
         public double[] GammaFixValues { get; } = { 2.2, 2.4, 2.6 };
 
-        /// <summary>
-        /// Target gamma for the fix. Changing this while the fix is already live deliberately does
-        /// nothing to the running DWM: the patch is baked into shaders that already exist, so a new
-        /// value only takes effect on the next off/on cycle.
-        /// </summary>
+        private const string GammaPreferenceKey = @"HKEY_CURRENT_USER\Software\DwmLutGUI";
+
+        private void LoadGammaTarget()
+        {
+            try
+            {
+                var stored = Registry.GetValue(GammaPreferenceKey, "TargetGamma", null) as string;
+                if (double.TryParse(stored, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var value)
+                    && GammaFixValues.Contains(value)) Injector.GammaFixValue = value;
+            }
+            catch (Exception ex) { GuiDiag.LogError("Read target gamma", ex); }
+        }
+
         public double SelectedGammaValue
         {
             get => Injector.GammaFixValue;
             set
             {
-                if (Injector.GammaFixValue == value) return;
+                if (!GammaFixValues.Contains(value) || Injector.GammaFixValue == value) return;
                 Injector.GammaFixValue = value;
                 OnPropertyChanged(nameof(SelectedGammaValue));
-                SaveConfig();   // this value is what the next launch patches with
-                GuiDiag.Log("gamma target set to " + value.ToString("0.0") +
-                            (GammaFixActive ? " (fix is live - off/on required for it to take effect)" : ""));
+                try { Registry.SetValue(GammaPreferenceKey, "TargetGamma",
+                    value.ToString("0.0", CultureInfo.InvariantCulture), RegistryValueKind.String); }
+                catch (Exception ex) { GuiDiag.LogError("Save target gamma", ex); }
             }
         }
 
-        /// <summary>"On" is available only when the fix isn't already live and we are ready.</summary>
-        public bool CanEnableGammaFix =>
-            CanApply && !_gammaFixActive && !IsBusy && !GammaFixCoolingDown;
+        // Both directions need to know whether a LUT must be restored.
+        private bool CanChangeGammaFix => CanApply && _lutStatus.HasValue && !IsBusy && !GammaFixCoolingDown;
+        public bool CanEnableGammaFix => CanChangeGammaFix && _gammaStatus == false;
+        public bool CanDisableGammaFix => CanChangeGammaFix && GammaFixActive;
 
-        /// <summary>"Off" mirrors it: only when the fix IS live and we are ready.</summary>
-        public bool CanDisableGammaFix =>
-            _gammaFixActive && !IsBusy && !GammaFixCoolingDown;
+        internal bool CanDisableBothNow()
+        {
+            if (!CanApply || IsBusy || GammaFixCoolingDown) return false;
+
+            // Pending startup actions do not count as active corrections.
+            UpdateActiveStatus(true);
+            return IsActive && CanDisableGammaFix;
+        }
 
         /// <summary>Row label, with a note while the buttons are held back so the wait is explained.</summary>
         public string GammaFixLabel
@@ -426,14 +415,16 @@ namespace DwmLutGUI
         private bool _updatingMonitors;
         public ObservableCollection<MonitorData> Monitors { get; }
 
-        public void UpdateMonitors()
+        public void UpdateMonitors() => UpdateMonitors(GuiConfig.Read());
+
+        private void UpdateMonitors(XElement config)
         {
             _updatingMonitors = true;
-            try { UpdateMonitorsCore(); }
+            try { UpdateMonitorsCore(config?.Descendants("monitor").ToList()); }
             finally { _updatingMonitors = false; }
         }
 
-        private void UpdateMonitorsCore()
+        private void UpdateMonitorsCore(List<XElement> config)
         {
             // Query the display topology BEFORE clearing anything. QueryDisplayConfig legitimately
             // fails with ERROR_NOT_SUPPORTED while the topology is in flux - which is exactly the
@@ -465,47 +456,6 @@ namespace DwmLutGUI
 
             _allMonitors.Clear();
             Monitors.Clear();
-            List<XElement> config = null;
-            if (File.Exists(_configPath))
-            {
-                try
-                {
-                    var cfg = XElement.Load(_configPath);
-                    config = cfg.Descendants("monitor").ToList();
-                    _toggleKey = (Key)Enum.Parse(typeof(Key), (string)cfg.Attribute("lut_toggle"));
-                    _autostartAsked = (bool?)cfg.Attribute("autostart_asked") ?? false;
-
-                    // Gamma value + startup option. Old config.xml files simply lack the attributes,
-                    // so both fall back to their defaults. A value outside the offered range (or a
-                    // hand-edited NaN) is ignored rather than pushed into the patcher.
-                    var gammaValue = (double?)cfg.Attribute("gamma_fix_value");
-                    var seededGamma = Injector.GammaFixValue;
-                    if (gammaValue.HasValue && !double.IsNaN(gammaValue.Value) && !double.IsInfinity(gammaValue.Value) &&
-                        gammaValue.Value >= 1.0 && gammaValue.Value <= 4.0)
-                    {
-                        Injector.GammaFixValue = gammaValue.Value;
-                    }
-                    if (Injector.GammaFixValue != seededGamma)
-                        OnPropertyChanged(nameof(SelectedGammaValue));
-
-                    var gammaAuto = (bool?)cfg.Attribute("gamma_fix_auto") ?? false;
-                    if (_gammaFixAuto != gammaAuto)
-                    {
-                        _gammaFixAuto = gammaAuto;
-                        OnPropertyChanged(nameof(GammaFixAutoEnabled));
-                    }
-                }
-                catch
-                {
-                    _toggleKey = Key.Pause;
-                    _autostartAsked = false;
-                }
-            }
-            else
-            {
-                _toggleKey = Key.Pause;
-                _autostartAsked = false;
-            }
 
             // Globally-unique 1-based ordinal. This is the identity used purely for the '#' column;
             // it is independent of DisplaySource.SourceId (which is per-adapter and collides on
@@ -614,11 +564,14 @@ namespace DwmLutGUI
 
         public void ReInject()
         {
-            Injector.Uninject();
-            if (!Monitors.All(monitor =>
-                    string.IsNullOrEmpty(monitor.SdrLutPath) && string.IsNullOrEmpty(monitor.HdrLutPath)))
+            using (SharedFileLock.LutStaging())
             {
-                Injector.Inject(Monitors);
+                Injector.Uninject();
+                if (!Monitors.All(monitor =>
+                        string.IsNullOrEmpty(monitor.SdrLutPath) && string.IsNullOrEmpty(monitor.HdrLutPath)))
+                {
+                    Injector.Inject(Monitors);
+                }
             }
 
             _activeConfig = _lastConfig;
@@ -629,49 +582,57 @@ namespace DwmLutGUI
 
         public void Uninject()
         {
-            Injector.Uninject();
+            using (SharedFileLock.LutStaging()) Injector.Uninject();
             UpdateActiveStatus(true);
         }
 
-        /// <summary>Turn the gamma fix on. Leaves the LUT exactly as it was.</summary>
-        public void EnableGammaFix()
+        internal bool TryFinishTrayExit(bool disableLut, bool unfixGamma)
         {
-            if (IsBusy || GammaFixCoolingDown)
+            // The menu and any LUT redraw can both outlive the last status reading.
+            UpdateActiveStatus(true);
+
+            // Never let a gamma change restore a LUT whose removal failed or is unverified.
+            if (unfixGamma && (!disableLut || _lutStatus == false) && CanDisableGammaFix)
             {
-                GuiDiag.Log("gamma ON ignored (operation in progress or cooling down)");
-                return;
+                // This refreshes both states again and reports any operation error itself.
+                if (!ApplyGammaFixChange(false)) return false;
             }
 
-            var lutWasActive = IsActive;
-            // A deliberate On from the user cancels a manual-Off suspension for the session.
-            _gammaAutoSuspended = false;
-            _gammaAutoFailedAttempts = 0;
-            _gammaAutoRetryAfterUtc = DateTime.MinValue;
-            GammaFixEnabled = true;
-            ApplyGammaFixChange(lutWasActive);
+            // The public active flags also return false for unknown states.
+            if ((!disableLut || _lutStatus == false) && (!unfixGamma || _gammaStatus == false))
+                return true;
+
+            System.Windows.MessageBox.Show(
+                "Could not confirm that all requested corrections are off. Check the status and try again.\n\n" +
+                "LUT: " + ActivityText(_lutStatus) + "\nHDR gamma fix: " + ActivityText(_gammaStatus),
+                "DwmLutGUI - Exit cancelled", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            return false;
         }
 
-        /// <summary>Turn the gamma fix off. Leaves the LUT exactly as it was.</summary>
-        public void DisableGammaFix()
+        /// <returns>True when the change finished without a reported error. Live gamma state is reported separately.</returns>
+        public bool EnableGammaFix() => RequestGammaFix(true);
+        public void DisableGammaFix() => RequestGammaFix(false);
+
+        private bool RequestGammaFix(bool enable)
         {
-            if (IsBusy || GammaFixCoolingDown)
+            if (!CanApply || IsBusy || GammaFixCoolingDown) return false;
+            // Button and CLI requests can arrive between status ticks.
+            UpdateActiveStatus(true);
+            return ApplyGammaFixChange(enable);
+        }
+
+        private bool ApplyGammaFixChange(bool enable)
+        {
+            var allowed = enable ? CanEnableGammaFix : CanDisableGammaFix;
+            if (!allowed)
             {
-                GuiDiag.Log("gamma OFF ignored (operation in progress or cooling down)");
-                return;
+                GuiDiag.Log(_lutStatus.HasValue ? "Gamma change unavailable" : "Gamma change skipped: LUT status unknown");
+                return false;
             }
 
-            var lutWasActive = IsActive;
-            // The startup option stays enabled (it means "enable at startup", not "keep it on"), but
-            // the watcher must not undo this manual choice by patching the fix straight back in.
-            _gammaAutoSuspended = true;
-            GammaFixEnabled = false;
-            ApplyGammaFixChange(lutWasActive);
-        }
-
-        private void ApplyGammaFixChange(bool keepLutActive)
-        {
+            var keepLutActive = _lutStatus.Value;
             var monitorsBefore = Monitors.Count;
-            GuiDiag.Log("=== gamma fix -> " + (Injector.GammaFixEnabled ? "ON" : "OFF") +
+            GuiDiag.Log("=== gamma fix -> " + (enable ? "ON" : "OFF") +
                         " (keepLutActive=" + keepLutActive + ", monitors=" + monitorsBefore + ") ===");
             var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -681,19 +642,54 @@ namespace DwmLutGUI
             _suppressDisplayEvents = true;
             try
             {
-                ApplyGammaFixChangeCore(keepLutActive);
-            }
-            catch (Exception ex)
-            {
-                GuiDiag.LogError("ApplyGammaFixChange", ex);
-                throw;
+                var errors = new List<string>();
+                try
+                {
+                    // A LUT restoration uses the shared staging files across the whole operation.
+                    using (keepLutActive ? SharedFileLock.LutStaging() : null)
+                    {
+                        // Another session may have held the staging lock for several seconds.
+                        if (keepLutActive && Injector.GetStatus() != true)
+                            throw new InvalidOperationException("The active LUT could not be verified. HDR gamma was left unchanged.");
+                        GammaFixEnabled = enable;
+                        ApplyGammaFixChangeCore(keepLutActive);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    GuiDiag.LogError("ApplyGammaFixChange", ex);
+                    errors.Add(ex.Message);
+                }
+
+                // Re-read display state even after a failure so the GUI reports what survived.
+                try { UpdateMonitors(); }
+                catch (Exception ex)
+                {
+                    GuiDiag.LogError("Refresh monitors after HDR change", ex);
+                    errors.Add("The monitor list could not be refreshed. " + ex.Message);
+                }
+                UpdateActiveStatus(true);
+                if (Monitors.Count < monitorsBefore)
+                    errors.Add("Fewer displays are available after the HDR change. Check Windows display settings.");
+                if (keepLutActive && _lutStatus != true)
+                {
+                    errors.Add(_lutStatus == false
+                        ? "The previously active LUT is now inactive. Use LUT Apply to restore your selection."
+                        : "The status of the previously active LUT could not be verified. Check its status before making another change.");
+                }
+                if (errors.Count == 0) return true;
+
+                var message = string.Join("\n\n", errors);
+                GuiDiag.Log(message);
+                System.Windows.MessageBox.Show(message, "HDR gamma fix",
+                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+                return false;
             }
             finally
             {
                 _suppressDisplayEvents = false;
                 _gammaOpInProgress = false;
                 RaiseBusyDependents();
-                // Invalidate the published values so the next tick definitely republishes.
                 _lastGammaLabel = null;
                 _lastCanEnableGamma = null;
                 _lastCanDisableGamma = null;
@@ -702,133 +698,14 @@ namespace DwmLutGUI
                 OnPropertyChanged(nameof(GammaFixLabel));
                 GuiDiag.Log("=== gamma fix sequence done in " + sw.ElapsedMilliseconds + "ms ===");
             }
-
-            // Re-read the topology once things have settled, so the monitor list reflects reality
-            // after the restart even though the events during it were ignored.
-            UpdateMonitors();
-            UpdateActiveStatus(true);
-            GuiDiag.Log("post-settle: monitors=" + Monitors.Count + " lutActive=" + IsActive +
-                        " gammaActive=" + GammaFixActive);
-
-            if (Monitors.Count < monitorsBefore)
-            {
-                // The display pipeline did not come back intact. Restarting DWM again now would
-                // very likely make it worse, so this is surfaced rather than silently retried.
-                GuiDiag.Log("*** DISPLAY LOST: monitor count fell from " + monitorsBefore + " to " +
-                            Monitors.Count + " across the DWM restart. Avoid further gamma toggles " +
-                            "until the display configuration has recovered (reconnect the display or reboot).");
-            }
-        }
-
-        /// <summary>
-        /// Startup path for the persisted "enable automatically" option. Never shows a dialog: at
-        /// logon there may be nobody to dismiss one, and a modal here would block the launch. Any
-        /// failure is logged and left to the status line, which reads the real state out of DWM.
-        /// </summary>
-        public void AutoEnableGammaFixAtStartup()
-        {
-            if (!_gammaFixAuto)
-            {
-                GuiDiag.Auto("startup: option is off in config.xml, not patching");
-                return;
-            }
-
-            if (!CanApply)
-            {
-                GuiDiag.Auto("startup: skipped, this process cannot patch DWM (no debug privilege)");
-                return;
-            }
-
-            // A launch that finds the patch still live (GUI restarted, DWM not) must not restart DWM
-            // again: the baked exponent cannot be changed that way, so it would only cost a flash.
-            var live = Injector.GetGammaFixStatus(true);
-            if (live == true)
-            {
-                Injector.GammaFixEnabled = true;
-                GammaFixActive = true;
-                GuiDiag.Auto("startup: fix already live in DWM, skipping the patch " +
-                             "(value changes need Off/On)");
-                return;
-            }
-
-            GuiDiag.Auto("startup: patching, gamma " + Injector.GammaFixValue.ToString("0.0"));
-            try
-            {
-                GammaFixEnabled = true;
-                ApplyGammaFixChange(IsActive);
-                GuiDiag.Auto("startup: patch finished, live=" + GammaFixActive);
-            }
-            catch (Exception ex)
-            {
-                // Leave the intent off so the UI keeps telling the truth (the status probe reports
-                // what is actually in DWM, and the On button becomes available again).
-                GammaFixEnabled = false;
-                _gammaAutoFailedAttempts++;
-                GuiDiag.AutoError("startup patch", ex);
-            }
-        }
-
-        /// <summary>
-        /// Watches for the patch disappearing from DWM while the auto option is on - which happens
-        /// whenever DWM itself restarts (driver reset, display-config change, a crash). Re-patching
-        /// has to go through the same kill-and-patch sequence as the On button, so this is gated to
-        /// stay well away from restart storms: two fresh readings must agree, DWM restarts are
-        /// already rate-limited by the shared cooldown, each failure waits a minute, and after three
-        /// failures the session stops trying.
-        /// </summary>
-        private void MaybeAutoRepatchGammaFix()
-        {
-            if (!_gammaFixAuto || _gammaAutoSuspended) return;
-            if (!CanApply || IsBusy || _suppressDisplayEvents || GammaFixCoolingDown) return;
-            if (_gammaAutoFailedAttempts >= GammaAutoMaxFailedAttempts) return;
-            if (DateTime.UtcNow < _gammaAutoRetryAfterUtc) return;
-
-            // Cheap cached answer first; only pay for a fresh 4 MB read when it says "not patched".
-            if (Injector.GetGammaFixStatus(false) != false)
-            {
-                _gammaAutoInactiveReads = 0;
-                return;
-            }
-
-            // Confirm: the cache can be seconds old, and a DWM that is still starting up can read as
-            // unpatched while it is in fact about to be patched by an in-flight operation.
-            if (Injector.GetGammaFixStatus(true) != false)
-            {
-                _gammaAutoInactiveReads = 0;
-                return;
-            }
-
-            if (++_gammaAutoInactiveReads < GammaAutoConfirmReads) return;
-            _gammaAutoInactiveReads = 0;
-
-            GuiDiag.Auto("watcher: fix is gone from DWM (DWM restarted), re-patching at gamma " +
-                         Injector.GammaFixValue.ToString("0.0"));
-            try
-            {
-                GammaFixEnabled = true;
-                ApplyGammaFixChange(IsActive);
-                _gammaAutoFailedAttempts = 0;
-                GuiDiag.Auto("watcher: re-patch finished, live=" + GammaFixActive);
-            }
-            catch (Exception ex)
-            {
-                _gammaAutoFailedAttempts++;
-                _gammaAutoRetryAfterUtc = DateTime.UtcNow.AddMilliseconds(GammaAutoRetryBackoffMs);
-                GuiDiag.AutoError("watcher re-patch (attempt " + _gammaAutoFailedAttempts +
-                                  " of " + GammaAutoMaxFailedAttempts + ")", ex);
-            }
         }
 
         private void ApplyGammaFixChangeCore(bool keepLutActive)
         {
-            Injector.Uninject();
-            GuiDiag.Log("  uninjected");
-
-            // Stage first: none of the file/ACL work depends on DWM, and doing it after the
-            // restart would put it inside the window where DWM is creating its shaders. Staging
-            // first also means a staging failure leaves DWM untouched instead of already killed.
+            // Only touch the shared LUT staging files when this session has a LUT to restore.
             if (keepLutActive)
             {
+                Injector.Uninject();
                 Injector.StageForInject(Monitors);
                 GuiDiag.Log("  staged LUTs for re-inject");
             }
@@ -855,10 +732,6 @@ namespace DwmLutGUI
                 _activeConfig = _lastConfig;
                 UpdateConfigChanged();
             }
-
-            // Re-reads the real state out of DWM, so a patch that silently failed shows up as
-            // the fix being off rather than the button lying.
-            UpdateActiveStatus();
         }
 
         private void UpdateActiveStatus(bool forceGammaCheck = false)
@@ -866,39 +739,44 @@ namespace DwmLutGUI
             // Ground truth from DWM's memory, same idea as GetStatus() for the LUT DLL. The check
             // reads DWM's mapped dwmcore image, so the 1s status timer takes a cached answer and
             // only real state changes force a fresh read.
-            var gamma = Injector.GetGammaFixStatus(forceGammaCheck);
-            if (gamma != null)
-            {
-                GammaFixActive = (bool)gamma;
-                Injector.GammaFixEnabled = (bool)gamma;   // keep the intent in sync with reality
-                OnPropertyChanged(nameof(GammaFixEnabled));
-            }
+            bool? gamma = null, lut = null;
+            try { gamma = Injector.GetGammaFixStatus(forceGammaCheck); }
+            catch (Exception ex) { GuiDiag.LogError("Read gamma status", ex); }
+            try { lut = Injector.GetStatus(); }
+            catch (Exception ex) { GuiDiag.LogError("Read LUT status", ex); }
 
-            var status = Injector.GetStatus();
-            if (status != null)
+            var gammaChanged = _gammaStatus != gamma;
+            var lutChanged = _lutStatus != lut;
+            _gammaStatus = gamma;
+            _lutStatus = lut;
+            if (gamma.HasValue) GammaFixEnabled = gamma.Value;
+            if (gammaChanged) OnPropertyChanged(nameof(GammaFixActive));
+            if (gammaChanged || lutChanged)
             {
-                // IsActive stays LUT-specific: it gates the Disable button, which unloads the LUT and
-                // cannot turn the gamma fix off (that needs a DWM restart via the gamma Off button).
-                IsActive = (bool)status;
+                OnPropertyChanged(nameof(CanEnableGammaFix));
+                OnPropertyChanged(nameof(CanDisableGammaFix));
+            }
+            if (lutChanged)
+            {
+                OnPropertyChanged(nameof(IsActive));
+                OnPropertyChanged(nameof(CanDisableLut));
+            }
+            UpdateStatusText();
+        }
 
-                // The status line is the broader "is this tool doing anything" indicator, so either
-                // correction counts. The "(changed)" hint stays tied to the LUT, since it means
-                // "press Apply to re-apply" and would be meaningless with no LUT applied.
-                var lutActive = status == true;
-                if (lutActive || GammaFixActive)
-                {
-                    ActiveText = "Active" + (lutActive && _configChanged ? " (changed)" : "");
-                }
-                else
-                {
-                    ActiveText = "Inactive";
-                }
-            }
-            else
-            {
-                IsActive = false;
-                ActiveText = "???";
-            }
+        private void UpdateStatusText()
+        {
+            var lutState = ActivityText(_lutStatus);
+            if (IsActive && _configChanged) lutState += " (changed)";
+
+            ActiveText = $"LUT {lutState}   |   HDR gamma fix {ActivityText(_gammaStatus)}"
+                + (_hdrStartupSummary == null ? "" : $" ({_hdrStartupSummary})");
+        }
+
+        private static string ActivityText(bool? active)
+        {
+            if (!active.HasValue) return "unknown";
+            return active.Value ? "active" : "inactive";
         }
 
         public void OnDisplaySettingsChanged(object sender, EventArgs e)
@@ -954,15 +832,6 @@ namespace DwmLutGUI
             catch (Exception ex)
             {
                 GuiDiag.LogError("DispatcherTimer_Tick/RefreshGammaGating", ex);
-            }
-
-            try
-            {
-                MaybeAutoRepatchGammaFix();
-            }
-            catch (Exception ex)
-            {
-                GuiDiag.LogError("DispatcherTimer_Tick/MaybeAutoRepatchGammaFix", ex);
             }
         }
 

@@ -16,11 +16,12 @@ namespace DwmLutGUI
         private static readonly string DllName;
         private static readonly string DllPath;
         private static readonly string LutsPath;
+        private static readonly uint? GuiSessionId;
+        private static readonly string SystemDwmPath = Path.Combine(Environment.SystemDirectory, "dwm.exe");
 
         /// <summary>
-        /// SDR-in-HDR gamma fix. When true, a marker file is staged next to the LUTs and the
-        /// injected DLL patches DWM's SDR->scRGB shaders to a pure gamma curve. After injecting
-        /// (or unloading) we cycle advanced colour so DWM rebuilds those shaders.
+        /// Requested state of the SDR-in-HDR gamma correction. The GUI synchronizes this
+        /// value with the observed state when it can read it.
         /// </summary>
         public static bool GammaFixEnabled { get; set; }
 
@@ -36,6 +37,12 @@ namespace DwmLutGUI
 
         static Injector()
         {
+            using (var gui = Process.GetCurrentProcess())
+            {
+                if (ProcessIdToSessionId((uint)gui.Id, out var sessionId))
+                    GuiSessionId = sessionId;
+            }
+
             var basePath = Environment.ExpandEnvironmentVariables("%SYSTEMROOT%\\Temp\\");
             DllName = "dwm_lut.dll";
             DllPath = basePath + DllName;
@@ -56,40 +63,86 @@ namespace DwmLutGUI
 #endif
                 NoDebug = true;
             }
+
+            _restartCooldownMs = InitialRestartCooldownMs();
+            _restartTimer.Start();
+        }
+
+        private static bool IsGuiSession(uint pid)
+        {
+            return ProcessIdToSessionId(pid, out var sessionId) && sessionId == GuiSessionId;
+        }
+
+        private static IEnumerable<Process> CurrentSessionCompositors()
+        {
+            if (!GuiSessionId.HasValue) yield break;
+
+            var candidates = Process.GetProcessesByName("dwm");
+            try
+            {
+                foreach (var dwm in candidates)
+                {
+                    var pid = (uint)dwm.Id;
+                    if (!IsGuiSession(pid)) continue;
+
+                    // A PID from the snapshot can be recycled. Hold a query-only handle while
+                    // the caller uses it, and verify the live session and executable after opening it.
+                    var guard = OpenProcess(DesiredAccess.ProcessQueryLimitedInformation, false, pid);
+                    if (guard == IntPtr.Zero) continue;
+                    try
+                    {
+                        var image = new StringBuilder(SystemDwmPath.Length + 1);
+                        var length = (uint)image.Capacity;
+                        if (IsGuiSession(pid) && QueryFullProcessImageName(guard, 0, image, ref length) &&
+                            string.Equals(image.ToString(), SystemDwmPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            yield return dwm;
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(guard);
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var dwm in candidates) dwm.Dispose();
+            }
         }
 
         public static bool? GetStatus()
         {
             if (NoDebug) return null;
 
-            var dwmInstances = Process.GetProcessesByName("dwm");
-            if (dwmInstances.Length == 0) return null;
-
-            bool? result = false;
-            foreach (var dwm in dwmInstances)
+            var found = false;
+            var unreadable = false;
+            foreach (var dwm in CurrentSessionCompositors())
             {
+                found = true;
                 try
                 {
+                    var loaded = false;
                     var modules = dwm.Modules;
                     foreach (ProcessModule module in modules)
                     {
                         if (module.ModuleName == DllName)
                         {
-                            result = true;
+                            loaded = true;
                         }
 
                         module.Dispose();
                     }
+                    if (loaded) return true;
                 }
                 catch
                 {
-                    result = null;
+                    unreadable = true;
                 }
-
-                dwm.Dispose();
             }
 
-            return result;
+            if (!found || unreadable) return null;
+            return false;
         }
 
         private static void CopyOrConvertLut(string source, string dest)
@@ -231,12 +284,9 @@ namespace DwmLutGUI
         {
             try
             {
-                var dwmInstances = Process.GetProcessesByName("dwm");
-                if (dwmInstances.Length == 0) return null;
-
                 var needle = SrgbBreakpointTriple();
 
-                foreach (var dwm in dwmInstances)
+                foreach (var dwm in CurrentSessionCompositors())
                 {
                     IntPtr baseAddr = IntPtr.Zero;
                     var size = 0;
@@ -306,8 +356,51 @@ namespace DwmLutGUI
             return null;
         }
 
+        private const int MinRestartIntervalMs = 6000;
+        private static readonly Stopwatch _restartTimer = new Stopwatch();
+        private static int _restartCooldownMs;
+
+        private static int InitialRestartCooldownMs()
+        {
+            // A new GUI has no restart history. Use the youngest verified compositor in
+            // this session, then measure the rest of the wait with a monotonic timer.
+            try
+            {
+                DateTime? newest = null;
+                foreach (var dwm in CurrentSessionCompositors())
+                {
+                    var started = dwm.StartTime.ToUniversalTime();
+                    if (!newest.HasValue || started > newest.Value) newest = started;
+                }
+
+                if (newest.HasValue)
+                {
+                    var ageMs = (DateTime.UtcNow - newest.Value).Ticks / TimeSpan.TicksPerMillisecond;
+                    if (ageMs >= 0) return (int)Math.Max(0L, MinRestartIntervalMs - ageMs);
+                }
+            }
+            catch (Exception ex)
+            {
+                GuiDiag.LogError("Read compositor start time", ex);
+            }
+
+            // No reliable timestamp during a transition. Wait one full interval.
+            return MinRestartIntervalMs;
+        }
+
         /// <summary>
-        /// Kills every dwm.exe and waits until the replacement processes have loaded
+        /// Milliseconds still to wait before another DWM restart is allowed, 0 when ready. The GUI
+        /// disables the gamma buttons while this is non-zero, so the wait is visible instead of
+        /// being a frozen window - and, more importantly, so repeat clicks cannot queue up into a
+        /// burst of restarts.
+        /// </summary>
+        public static int RestartCooldownRemainingMs
+        {
+            get => (int)Math.Max(0L, _restartCooldownMs - _restartTimer.ElapsedMilliseconds);
+        }
+
+        /// <summary>
+        /// Restarts the GUI session's compositor and waits until its replacement has loaded
         /// dwmcore.dll. Windows restarts DWM automatically within a second or so.
         ///
         /// Why this is needed for the EOTF fix: DWM builds its pixel shader objects from the
@@ -318,59 +411,21 @@ namespace DwmLutGUI
         ///
         /// Costs a brief black flash. Only used when the EOTF fix is being turned on or off.
         /// </summary>
-        private static readonly System.Diagnostics.Stopwatch _sinceLastRestart = new System.Diagnostics.Stopwatch();
-        private const int MinRestartIntervalMs = 6000;
-
-        /// <summary>
-        /// Milliseconds still to wait before another DWM restart is allowed, 0 when ready. The GUI
-        /// disables the gamma buttons while this is non-zero, so the wait is visible instead of
-        /// being a frozen window - and, more importantly, so repeat clicks cannot queue up into a
-        /// burst of restarts.
-        /// </summary>
-        public static int RestartCooldownRemainingMs
-        {
-            get
-            {
-                if (!_sinceLastRestart.IsRunning) return 0;
-                var left = MinRestartIntervalMs - (int)_sinceLastRestart.ElapsedMilliseconds;
-                return left > 0 ? left : 0;
-            }
-        }
-
         public static void RestartDwmAndWait(int timeoutMs = 10000)
         {
-            // Only restart DWM for the session we are actually running in. Other sessions' DWM
-            // belongs to other logged-in users, and killing it would blank their desktop for no
-            // reason. (Injection enumerates every instance, but injecting is far less disruptive
-            // than killing.)
-            // Restarting DWM tears down and rebuilds the whole display pipeline. Doing it several
-            // times in quick succession has been observed to leave a multi-monitor setup in a bad
-            // state (a display dropping out, scaling and HDR reset), so consecutive restarts are
-            // spaced out. This is a deliberate, user-initiated action, so waiting is acceptable.
-            // The GUI disables the gamma buttons for the whole cooldown, so this should normally be
-            // a no-op. It stays as a backstop for any other caller (hotkey, automation) - capped, so
-            // it can never freeze the UI thread for the full window.
-            var remaining = RestartCooldownRemainingMs;
-            if (remaining > 0)
-            {
-                var wait = Math.Min(remaining, 1500);
-                GuiDiag.Log("[restart] cooldown backstop: " + remaining + "ms remaining, waiting " + wait + "ms");
-                System.Threading.Thread.Sleep(wait);
-            }
-            _sinceLastRestart.Restart();
+            // Repeated restarts can disrupt multi-monitor layouts. Reject early calls
+            // even if a caller skipped the GUI's cooldown check.
+            if (RestartCooldownRemainingMs > 0)
+                throw new InvalidOperationException("The display is still settling. Wait before changing HDR gamma again.");
+            _restartCooldownMs = MinRestartIntervalMs;
+            _restartTimer.Restart();
+            _statusAge.Reset();
 
-            var mySession = Process.GetCurrentProcess().SessionId;
-            GuiDiag.Log("[restart] killing dwm.exe in session " + mySession);
+            GuiDiag.Log("[restart] restarting DWM in GUI session " + GuiSessionId);
 
             var oldPids = new HashSet<int>();
-            foreach (var p in Process.GetProcessesByName("dwm"))
+            foreach (var p in CurrentSessionCompositors())
             {
-                try
-                {
-                    if (p.SessionId != mySession) continue;
-                }
-                catch { continue; }
-
                 oldPids.Add(p.Id);
                 try
                 {
@@ -385,8 +440,7 @@ namespace DwmLutGUI
 
             if (oldPids.Count == 0)
             {
-                GuiDiag.Log("[restart] no dwm.exe found in this session - nothing to restart");
-                return;
+                throw new InvalidOperationException("Could not verify the Desktop Window Manager in this Windows session.");
             }
 
             // Wait for replacement processes that have dwmcore.dll mapped. Injecting before
@@ -397,7 +451,7 @@ namespace DwmLutGUI
                 System.Threading.Thread.Sleep(100);
 
                 var fresh = 0;
-                foreach (var p in Process.GetProcessesByName("dwm"))
+                foreach (var p in CurrentSessionCompositors())
                 {
                     if (oldPids.Contains(p.Id)) continue;
                     try
@@ -429,6 +483,7 @@ namespace DwmLutGUI
 
             GuiDiag.Log("[restart] TIMEOUT after " + sw.ElapsedMilliseconds +
                         "ms waiting for dwm.exe to come back with dwmcore.dll loaded");
+            throw new TimeoutException("The replacement Desktop Window Manager could not be verified in this Windows session. The HDR gamma change was stopped.");
         }
 
         /// <param name="includeLuts">
@@ -502,8 +557,19 @@ namespace DwmLutGUI
         /// </summary>
         public static void StageForInject(IEnumerable<MonitorData> monitors, bool includeLuts = true)
         {
-            ElevatePrivilege();
+            try
+            {
+                ElevatePrivilege();
+                StageLutFiles(monitors, includeLuts);
+            }
+            finally
+            {
+                RevertToSelf();
+            }
+        }
 
+        private static void StageLutFiles(IEnumerable<MonitorData> monitors, bool includeLuts)
+        {
             bool copied = false;
             for (int attempt = 0; attempt < 20; attempt++)
             {
@@ -552,7 +618,7 @@ namespace DwmLutGUI
                     if (!copied)
                     {
                         GuiDiag.Log("[stage] could not replace dwm_lut.dll - still locked by dwm.exe");
-                        return;   // skip this injection; the next display change will retry
+                        throw new IOException("The staged LUT DLL is in use and could not be replaced. The LUT operation was stopped.");
                     }
                 }
             }
@@ -582,55 +648,56 @@ namespace DwmLutGUI
         }
 
         /// <summary>
-        /// Loads the already-staged DLL into every dwm.exe and removes the staging directory.
+        /// Loads the already-staged LUT in the GUI session and removes the staging directory.
         /// Split from <see cref="StageForInject"/> so the slow part can happen before a DWM
         /// restart while this, the only part that needs a live DWM, happens after it.
         /// </summary>
         public static void InjectStaged()
         {
-            ElevatePrivilege();
-
-            var failed = false;
-            var bytes = Encoding.ASCII.GetBytes(DllPath);
-            var dwmInstances = Process.GetProcessesByName("dwm");
-            foreach (var dwm in dwmInstances)
+            try
             {
-                var address = VirtualAllocEx(dwm.Handle, IntPtr.Zero, (UIntPtr)bytes.Length,
-                    AllocationType.Reserve | AllocationType.Commit, MemoryProtection.ReadWrite);
-                WriteProcessMemory(dwm.Handle, address, bytes, (UIntPtr)bytes.Length, out _);
-                var thread = CreateRemoteThread(dwm.Handle, IntPtr.Zero, 0, LoadlibraryA, address, 0, out _);
-                WaitForSingleObject(thread, uint.MaxValue);
+                ElevatePrivilege();
 
-                GetExitCodeThread(thread, out var exitCode);
-                if (exitCode == 0)
+                var found = false;
+                var failed = false;
+                var bytes = Encoding.ASCII.GetBytes(DllPath);
+                foreach (var dwm in CurrentSessionCompositors())
                 {
-                    failed = true;
+                    found = true;
+                    var address = VirtualAllocEx(dwm.Handle, IntPtr.Zero, (UIntPtr)bytes.Length,
+                        AllocationType.Reserve | AllocationType.Commit, MemoryProtection.ReadWrite);
+                    WriteProcessMemory(dwm.Handle, address, bytes, (UIntPtr)bytes.Length, out _);
+                    var thread = CreateRemoteThread(dwm.Handle, IntPtr.Zero, 0, LoadlibraryA, address, 0, out _);
+                    WaitForSingleObject(thread, uint.MaxValue);
+
+                    GetExitCodeThread(thread, out var exitCode);
+                    if (exitCode == 0)
+                    {
+                        failed = true;
+                    }
+
+                    CloseHandle(thread);
+                    VirtualFreeEx(dwm.Handle, address, 0, FreeType.Release);
                 }
 
-                CloseHandle(thread);
-                VirtualFreeEx(dwm.Handle, address, 0, FreeType.Release);
+                ClearLutsFolder();
 
-                dwm.Dispose();
+                if (!found)
+                    throw new InvalidOperationException("Could not verify the Desktop Window Manager in this Windows session.");
+                if (!failed) return;
+
+                File.Delete(DllPath);
+                throw new Exception(
+                    "Failed to load or initialize DLL. This probably means that a LUT file is malformed or that DWM got updated.");
             }
-
-            ClearLutsFolder();
-
-            if (!failed)
+            finally
             {
                 RevertToSelf();
-                return;
             }
-
-            File.Delete(DllPath);
-
-            RevertToSelf();
-
-            throw new Exception(
-                "Failed to load or initialize DLL. This probably means that a LUT file is malformed or that DWM got updated.");
         }
 
         /// <summary>
-        /// Applies the SDR-in-HDR gamma fix to every dwm.exe by patching dwmcore's shader
+        /// Applies the SDR-in-HDR gamma fix in the GUI session by patching dwmcore's shader
         /// bytecode from outside the process, with DWM suspended. Call immediately after
         /// <see cref="RestartDwmAndWait"/>, before DWM has created its pixel shaders.
         /// Returns the total number of shader sites patched (0 = nothing changed).
@@ -646,11 +713,13 @@ namespace DwmLutGUI
             catch { }
 
             var total = 0;
+            var found = false;
             GuiDiag.Log("[eotf] applying gamma " + gamma.ToString("0.00") + " (elevated=" + elevated + ")");
             try
             {
-                foreach (var dwm in Process.GetProcessesByName("dwm"))
+                foreach (var dwm in CurrentSessionCompositors())
                 {
+                    found = true;
                     try
                     {
                         total += EotfPatcher.PatchProcess(dwm, (float)gamma);
@@ -659,10 +728,6 @@ namespace DwmLutGUI
                     {
                         GuiDiag.LogError("ApplyEotfPatch/PatchProcess pid=" + dwm.Id, ex);
                     }
-                    finally
-                    {
-                        dwm.Dispose();
-                    }
                 }
             }
             finally
@@ -670,8 +735,10 @@ namespace DwmLutGUI
                 if (elevated) RevertToSelf();
             }
 
-            GuiDiag.Log("[eotf] total sites patched across all dwm.exe: " + total);
+            GuiDiag.Log("[eotf] sites changed in GUI session " + GuiSessionId + ": " + total);
             _statusAge.Reset();   // force a fresh read next time we are asked
+            if (!found)
+                throw new InvalidOperationException("Could not verify the Desktop Window Manager in this Windows session.");
             return total;
         }
 
@@ -685,51 +752,50 @@ namespace DwmLutGUI
             }
             catch { }
 
-            var dwmInstances = Process.GetProcessesByName("dwm");
-            foreach (var dwm in dwmInstances)
+            try
             {
-                System.Diagnostics.ProcessModuleCollection modules = null;
-                for (int attempt = 0; attempt < 10; attempt++)
+                foreach (var dwm in CurrentSessionCompositors())
                 {
-                    try
-                    {
-                        modules = dwm.Modules;
-                        break;
-                    }
-                    catch
-                    {
-                        System.Threading.Thread.Sleep(100);
-                    }
-                }
-
-                if (modules != null)
-                {
-                    foreach (ProcessModule module in modules)
+                    System.Diagnostics.ProcessModuleCollection modules = null;
+                    for (int attempt = 0; attempt < 10; attempt++)
                     {
                         try
                         {
-                            if (module.ModuleName == DllName)
-                            {
-                                var thread = CreateRemoteThread(dwm.Handle, IntPtr.Zero, 0, FreeLibrary, module.BaseAddress,
-                                    0, out _);
-                                WaitForSingleObject(thread, uint.MaxValue);
-                                CloseHandle(thread);
-                            }
+                            modules = dwm.Modules;
+                            break;
                         }
-                        catch { }
-                        finally
+                        catch
                         {
-                            module.Dispose();
+                            System.Threading.Thread.Sleep(100);
+                        }
+                    }
+
+                    if (modules != null)
+                    {
+                        foreach (ProcessModule module in modules)
+                        {
+                            try
+                            {
+                                if (module.ModuleName == DllName)
+                                {
+                                    var thread = CreateRemoteThread(dwm.Handle, IntPtr.Zero, 0, FreeLibrary, module.BaseAddress,
+                                        0, out _);
+                                    WaitForSingleObject(thread, uint.MaxValue);
+                                    CloseHandle(thread);
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                module.Dispose();
+                            }
                         }
                     }
                 }
-
-                dwm.Dispose();
             }
-
-            if (elevated)
+            finally
             {
-                RevertToSelf();
+                if (elevated) RevertToSelf();
             }
 
             try
@@ -750,6 +816,12 @@ namespace DwmLutGUI
                 IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             CloseHandle(hFile);
         }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder image, ref uint length);
 
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetModuleHandle(string lpFileName);

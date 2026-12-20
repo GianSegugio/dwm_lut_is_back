@@ -9,7 +9,7 @@
 > This software injects a DLL into `dwm.exe` and hooks undocumented Windows internals.
 > 
 > **Note for games:**
-> Anti-cheat software may detect or reject modification of the Windows graphics pipeline, and some games prohibit color filters that can improve visibility. Disable and close DwmLut before launching competitive or anti-cheat-protected games.
+> Anti-cheat software may detect or reject modification of the Windows graphics pipeline, and some games prohibit color filters that can improve visibility. Turn off any active corrections and exit DwmLut before launching competitive or anti-cheat-protected games.
 
 ## Dependencies
 - **Visual C++ runtime (recommended):** [AIO Redistributable](https://www.techpowerup.com/download/visual-c-redistributable-runtime-package-all-in-one/)
@@ -25,14 +25,14 @@ Right now it should work on 20H2, 21H1, 21H2, 22H2, 23H2, 24H2, 25H2 builds >= 2
 
 ## Key Features
 
-- **Windows 11 Compatible**: Full support for the builds listed in [SUPPORTED_VERSIONS.txt](SUPPORTED_VERSIONS.txt), newer builds apply the latest profile. Older Windows versions are supported but untested (read [documentation](DOCUMENTATION.md) for details).
+- **Windows 11 Compatible**: Full support for the builds listed in [SUPPORTED_VERSIONS.txt](SUPPORTED_VERSIONS.txt), newer builds apply the latest profile. Older Windows versions are supported but most of them untested (read [documentation](DOCUMENTATION.md) for details).
 - **Multi-Monitor & Multi-GPU support**: Reliable LUT application across multiple displays and GPUs. Proper discrete GPU and integrated GPU handling with multi-GPU isolation (rendering resources are allocated and validated per graphics adapter and per output).
 - **Crash-resilient across device teardown:** Fullscreen apps that switch resolution (e.g. classic DirectDraw games) and monitors being connected or disconnected both make DWM destroy and recreate its graphics devices. DWM's resource-leak checker crashes the compositor if anything is still holding a device it destroys, so this fork hooks the exact point at which a device is removed and releases its LUT resources there — correctly timed regardless of compositing rate or power state — then rebuilds them automatically afterwards.
 - **Version-keyed build profiles:** Every supported `dwmcore.dll` build's signatures and offsets live in one self-contained table entry keyed by version, so adapting to a future Windows update is a single localized change.
 - **Fail-safe by design:** A process-wide kill-switch and structured-exception boundaries around the render path contain faults caught by the guarded render path; DWM composites normally instead of crash-looping.
 - **MPO / DirectFlip Management**: Automated `OverlayTestMode` handling for *windowed -> borderless -> direct-fullscreen-composition* transitions, plus a **composition-blocker overlay** that (only when a fullscreen app is detected on a monitor with an applicable LUT) forces that display to composite so the LUT applies to fullscreen/borderless apps that would otherwise IndependentFlip. Per-monitor, DPI-correct, and removed as soon as fullscreen ends. In summary, LUTs apply to composited surfaces (windowed apps, most fullscreen video, and legacy fullscreen games). **Fullscreen or borderless games that DWM promotes to IndependentFlip (direct scanout) bypass composition and will not show the LUT**; this is a DWM limitation with no compositor-side hook on 25H2. For those, an in-game overlay such as [ImGui](https://github.com/ocornut/imgui) is the right approach.
-- **SDR-in-HDR gamma fix**: In HDR mode Windows maps SDR content with the piecewise sRGB curve rather than the pure gamma curve content is actually graded against, which lifts blacks and washes it out — with no Windows setting to change it. An optional **On / Off** control patches DWM's own SDR-to-HDR conversion shaders to a pure gamma curve of your choice (2.2 / 2.4 / 2.6, default 2.4), correcting SDR content while leaving **native HDR content untouched**. It is independent of the LUT, so correctly-mapped SDR and a calibrated HDR display work at the same time. Toggling it restarts DWM (a brief black flash) and changes nothing on disk.
-- **Improved UI**: A comprehensive monitor table — properties are labelled rows, each monitor is a self-contained column — with per-monitor SDR/HDR LUT dropdowns and Browse / Next / Clear actions, a live per-monitor Status (inactive / active windowed / active fullscreen), a per-display Mode (SDR / WCG / HDR), a global Apply/Disable hotkey, an autostart toggle, and a tooltip on every control explaining what it does.
+- **SDR-in-HDR gamma fix**: In HDR mode Windows maps SDR content with the piecewise sRGB curve rather than the pure gamma curve content is actually graded against, which lifts blacks and washes it out — with no Windows setting to change it. An optional **On / Off** control patches DWM's own SDR-to-HDR conversion shaders to a pure gamma curve of your choice (2.2 / 2.4 / 2.6, default 2.4), correcting SDR content while leaving **native HDR content untouched**. It is independent of the LUT, so correctly-mapped SDR and a calibrated HDR display work at the same time. Toggling it restarts DWM and can briefly blank the screen. The correction runs in memory and leaves `dwmcore.dll` on disk unchanged.
+- **Improved UI**: A comprehensive monitor table — properties are labelled rows, each monitor is a self-contained column — with per-monitor SDR/HDR LUT dropdowns and Browse / Next / Clear actions, a live per-monitor Status (inactive / active windowed / active fullscreen), a per-display Mode (SDR / WCG / HDR), a global Apply/Disable hotkey, autostart toggles, and a tooltip on every control explaining what it does. The UI supports **Dark** and **Light** themes.
 - **Enhanced .cube Parser**: Support for DisplayCAL generated LUTs, including negative values and floating-point data.
 
 ## Usage
@@ -42,9 +42,9 @@ For [ColourSpace](https://lightillusion.com/colourspace.html) users with HT lice
 
 HDR LUTs must use BT.2020 + SMPTE ST 2084 values as input and output.
 
-If you use HDR and want SDR → HDR mapped content to follow the pure gamma curve it was authored for, instead of the piecewise sRGB curve Windows uses by default, turn the **scRGB piecewise → scRGB 2.x (HDR gamma fix)** on and pick the target gamma (2.2 / 2.4 / 2.6) from the dropdown beside it. It corrects how Windows maps SDR content into the HDR space and leaves native HDR content alone, so it can be used together with a calibrated HDR LUT. It restarts DWM each time it is switched, so set it once rather than toggling it repeatedly.
+If you use HDR and want SDR → HDR mapped content to follow the pure gamma curve it was authored for, instead of the piecewise sRGB curve Windows uses by default, pick the target gamma (2.2 / 2.4 / 2.6) from the dropdown and turn the **scRGB piecewise → scRGB 2.x (HDR gamma fix)** on. It corrects how Windows maps SDR content into the HDR space and leaves native HDR content alone, so it can be used together with a calibrated HDR LUT. It restarts DWM each time it is switched, so set it once rather than toggling it repeatedly.
 
-Minimizing the GUI will make it disappear from the taskbar, and you can use the context menu of the tray icon to quickly apply or disable all LUTs. For automation, you can start the exe with any (sensible) combination of `-apply`, `-disable`, `-minimize` and `-exit` as arguments (exact and case-sensitive: `-apply`, not `-Apply`). If DwmLut is already running — as it will be with autostart enabled — the arguments are handed to that instance and the second launch exits silently, so scripts and scheduled tasks keep working without a second copy or a dialog to dismiss.
+Minimizing the GUI hides it from the taskbar. Right-click the tray icon to apply/disable LUTs and fix/unfix the HDR gamma. You can also use the command line flags `-apply`, `-disable`, `-fix` and `-unfix`. Use `-minimize` to send the GUI to the tray and `-exit` to close it. All flags are case-sensitive and can be combined. Each Windows session can run its own copy of DwmLut. If two copies start together in your session, one opens the GUI and the other forwards any arguments to it. See [documentation](DOCUMENTATION.md) for flag combinations and sign-in behavior.
 
 ## Compiling
 Install [vcpkg](https://vcpkg.io/en/getting-started.html) for C++ dependency management:
@@ -56,7 +56,7 @@ Install [vcpkg](https://vcpkg.io/en/getting-started.html) for C++ dependency man
 
 Just open the projects in Visual Studio and compile a x64 Release build.
 
-> The injector links the C++ runtime **statically** (`/MT`, set in `lutdwm.vcxproj`), so `lutdwm.dll` doesn't depend on the target machine's `msvcp140.dll` version. This is deliberate: with a dynamic CRT (`/MD`), a DLL built with the VS2022 17.10+ toolset crashes in `std::mutex` on any machine whose runtime `msvcp140.dll` predates 14.40 (the `constexpr`-mutex ABI change). Leave the Runtime Library on `/MT`. (The Visual C++ Redistributable under **Dependencies** is still worth installing as a general safety net; static linking is what actually protects the injector.)
+> The injector links the C++ runtime **statically** (`/MT`, set in `lutdwm.vcxproj`), so `dwm_lut.dll` doesn't depend on the target machine's `msvcp140.dll` version. This is deliberate: with a dynamic CRT (`/MD`), a DLL built with the VS2022 17.10+ toolset crashes in `std::mutex` on any machine whose runtime `msvcp140.dll` predates 14.40 (the `constexpr`-mutex ABI change). Leave the Runtime Library on `/MT`. (The Visual C++ Redistributable under **Dependencies** is still worth installing as a general safety net; static linking is what actually protects the injector.)
 
 ## Changelog
 See [changelog](CHANGELOG.md) for new features and differences from ed1ii's [dwm_lut_fixed](https://github.com/ed1ii/dwm_lut_fixed).
@@ -83,4 +83,4 @@ Third-party components keep their own terms, reproduced in full in [LICENSE-THIR
 
 ---
 
-*Last updated: 9 November 2026*
+*Last updated: 19 December 2026*

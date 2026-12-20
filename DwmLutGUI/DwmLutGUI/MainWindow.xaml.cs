@@ -14,9 +14,9 @@ using System.Windows.Input;
 using Microsoft.Win32;
 using System.Windows.Interop;
 using System.Runtime.InteropServices;
-using System.Security.Principal;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Net;
-using System.Text.RegularExpressions;
 using ContextMenu = System.Windows.Forms.ContextMenu;
 using MenuItem = System.Windows.Forms.MenuItem;
 using MessageBox = System.Windows.Forms.MessageBox;
@@ -28,6 +28,14 @@ namespace DwmLutGUI
         private readonly MainViewModel _viewModel;
         private bool _applyOnCooldown;
         private bool _isExiting;
+        private readonly Queue<string[]> _forwardedCommands = new Queue<string[]>();
+        private bool _forwardingReady;
+        private bool _dispatchingForwarded;
+        private bool _hdrStartupHandled;
+        private bool _lutStartupPromptShown;
+        private StartupActions _pendingStartup;
+        private bool _applyAfterStartupFix;
+        private DesktopReadyDelay _desktopReadyDelay;
         // Active composition-blocker overlays, keyed by monitor origin "X,Y". One per monitor that is
         // BOTH LUT-active AND currently covered by a fullscreen app.
         private readonly Dictionary<string, OverlayWindow> _blockers = new Dictionary<string, OverlayWindow>();
@@ -112,12 +120,11 @@ namespace DwmLutGUI
         private readonly MenuItem _statusItem;
         private readonly MenuItem _applyItem;
         private readonly MenuItem _disableItem;
+        private readonly MenuItem _fixGammaItem;
+        private readonly MenuItem _unfixGammaItem;
         private readonly MenuItem _disableAndExitItem;
-
-        [DllImport("dwmapi.dll")]
-        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
-        private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        private readonly MenuItem _unfixGammaAndExitItem;
+        private readonly MenuItem _disableUnfixAndExitItem;
 
         public MainWindow()
         {
@@ -126,46 +133,17 @@ namespace DwmLutGUI
                 var args = Environment.GetCommandLineArgs().ToList();
                 args.RemoveAt(0);
 
-                if (Process.GetProcessesByName(Process.GetCurrentProcess().ProcessName).Length > 1)
-                {
-                    // Hand the flags to the instance that is already running rather than refusing:
-                    // with autostart on there is nearly always one in the tray, which used to make
-                    // the documented automation flags unusable. Deliberately silent - a script has
-                    // nobody to dismiss a dialog, and a modal here would block the launch forever.
-                    if (args.Count > 0)
-                    {
-                        SingleInstance.SendToRunningInstance(args);
-                    }
-                    else
-                    {
-                        MessageBox.Show(
-                            "There is an instance of the tool already running.",
-                            "Single instance guard",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Information);
-                    }
+                var app = (App)System.Windows.Application.Current;
+                // A one-shot launch yields ownership on exit. A long-lived GUI can receive while loading.
+                if (!args.Contains("-exit"))
+                    app.Instance.StartListener(
+                        forwarded => Dispatcher.BeginInvoke(new Action(() => OnForwardedArguments(forwarded))));
 
-                    Close();
-                    return;
-                }
-
+                app.Appearance.Initialize(app);
                 InitializeComponent();
-                ApplyDarkMode();
+                app.Appearance.ApplyTitleBar(new WindowInteropHelper(this).EnsureHandle());
                 _viewModel = (MainViewModel)DataContext;
                 _applyOnCooldown = false;
-
-                // Runs before the -apply flag on purpose: patching the gamma curve restarts DWM, so
-                // doing it first means the LUTs are then injected into the DWM that survives - one
-                // black flash per launch instead of two. Silently does nothing when the option is
-                // off or when DWM already carries the patch (a fresh GUI over a live DWM).
-                try
-                {
-                    _viewModel.AutoEnableGammaFixAtStartup();
-                }
-                catch (Exception ex)
-                {
-                    GuiDiag.LogError("startup auto gamma fix", ex);
-                }
 
                 if (ProcessArguments(args, true)) return;
 
@@ -185,25 +163,40 @@ namespace DwmLutGUI
 
                 _applyItem = new MenuItem();
                 contextMenu.MenuItems.Add(_applyItem);
-                _applyItem.Text = "Apply";
+                _applyItem.Text = "Apply LUT";
                 _applyItem.Click += delegate { Apply_Click(null, null); };
 
                 _disableItem = new MenuItem();
                 contextMenu.MenuItems.Add(_disableItem);
-                _disableItem.Text = "Disable";
+                _disableItem.Text = "Disable LUT";
                 _disableItem.Click += delegate { Disable_Click(null, null); };
+
+                _fixGammaItem = new MenuItem();
+                contextMenu.MenuItems.Add(_fixGammaItem);
+                _fixGammaItem.Text = "Fix HDR gamma";
+                _fixGammaItem.Click += delegate { GammaFixOn_Click(null, null); };
+
+                _unfixGammaItem = new MenuItem();
+                contextMenu.MenuItems.Add(_unfixGammaItem);
+                _unfixGammaItem.Text = "Unfix HDR gamma";
+                _unfixGammaItem.Click += delegate { Unfix_Click(null, null); };
 
                 contextMenu.MenuItems.Add("-");
 
                 _disableAndExitItem = new MenuItem();
                 contextMenu.MenuItems.Add(_disableAndExitItem);
-                _disableAndExitItem.Text = "Disable and exit";
-                _disableAndExitItem.Click += delegate
-                {
-                    Disable_Click(null, null);
-                    _isExiting = true;   // without this, MainWindow_Closing cancels the close and hides to tray
-                    Close();
-                };
+                _disableAndExitItem.Text = "Disable LUT and exit";
+                _disableAndExitItem.Click += delegate { ExitFromTray(disableLut: true, unfixGamma: false); };
+
+                _unfixGammaAndExitItem = new MenuItem();
+                contextMenu.MenuItems.Add(_unfixGammaAndExitItem);
+                _unfixGammaAndExitItem.Text = "Unfix HDR gamma and exit";
+                _unfixGammaAndExitItem.Click += delegate { ExitFromTray(disableLut: false, unfixGamma: true); };
+
+                _disableUnfixAndExitItem = new MenuItem();
+                contextMenu.MenuItems.Add(_disableUnfixAndExitItem);
+                _disableUnfixAndExitItem.Text = "Disable LUT, unfix HDR gamma and exit";
+                _disableUnfixAndExitItem.Click += delegate { ExitFromTray(disableLut: true, unfixGamma: true); };
 
                 var exitItem = new MenuItem();
                 contextMenu.MenuItems.Add(exitItem);
@@ -243,31 +236,23 @@ namespace DwmLutGUI
                 // the actual key, or "None" when no hotkey is set, instead of a blank box).
                 ToggleKeyCombo.SelectedItem = _viewModel.ToggleKey;
 
-                // Same reason, but here a spurious write is destructive: a ComboBox whose SelectedItem
-                // arrived before its items gets reset to the first item, and the TwoWay binding then
-                // writes that back through SelectedGammaValue - which persists it - silently
-                // overwriting the gamma value chosen last with 2.2 on every launch. Giving the items
-                // source in code, before the selection, removes the race entirely.
-                // No SelectedItem binding on purpose. WPF resets a ComboBox whose selection arrived
-                // before its items to the first item, and a TwoWay binding then writes that back -
-                // which persists 2.2 over whatever the user last chose, on every launch. The sync
-                // below is one-way, and only a real dropdown interaction writes to the model.
-                GammaValueCombo.ItemsSource = _viewModel.GammaFixValues;
-                SyncGammaComboFromModel();
-                GammaValueCombo.DropDownClosed += GammaValueCombo_DropDownClosed;
-                Loaded += delegate { SyncGammaComboFromModel(); };
-
                 Closing += MainWindow_Closing;
 
-                // Now that the window can service them, accept arguments from any later launch.
-                SingleInstance.StartListener(
-                    forwarded => Dispatcher.Invoke(new Action(() => OnForwardedArguments(forwarded))));
+                // A background launch offers the question when the user opens the tray window.
+                if (!_viewModel.AutostartAsked && !args.Contains("-minimize") && !args.Contains(StartupTask.HdrArgument))
+                    ContentRendered += FirstRunContentRendered;
+                else
+                {
+                    if (!_viewModel.StartupSelection.HasValue) RefreshStartupSelection();
+                    CheckForUpdates();
+                }
 
-                CheckAutostart();
-
-                // Reflect the task's real state in the toggle (CheckAutostart may have just created it).
-                _viewModel.AutostartEnabled = AutostartTaskExists();
-                CheckForUpdates();
+                // Deliver early requests after the window has finished its initial startup actions.
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _forwardingReady = true;
+                    DrainForwardedArguments();
+                }));
             }
             catch (Exception ex)
             {
@@ -314,6 +299,7 @@ namespace DwmLutGUI
             {
                 _restoringFromTray = false;
             }
+            OfferLutStartup();
         }
 
         protected override void OnStateChanged(EventArgs e)
@@ -336,6 +322,12 @@ namespace DwmLutGUI
             }
         }
 
+        protected override void OnClosed(EventArgs e)
+        {
+            KeepPendingStartup(StartupActions.None);
+            base.OnClosed(e);
+        }
+
         /// <summary>
         /// Applies the documented command-line flags. Shared by startup and by a second launch whose
         /// arguments were forwarded here, so both honour exactly the same set and precedence.
@@ -348,13 +340,29 @@ namespace DwmLutGUI
         private bool ProcessArguments(IList<string> args, bool atStartup)
         {
             // Matching is deliberately exact and case-sensitive: "-apply" works, "-Apply" does not.
-            if (args.Contains("-apply"))
+            // An explicit Off request takes precedence over either source of HDR activation.
+            var unfixRequested = args.Contains("-unfix");
+            if (unfixRequested) Unfix_Click(null, null);
+            if (!unfixRequested && args.Contains(StartupTask.HdrArgument))
             {
-                Apply_Click(null, null);
+                if (!args.Contains("-exit")) BeginHdrStartup(args.Contains("-apply"));
             }
-            else if (args.Contains("-disable"))
+            else
             {
-                Disable_Click(null, null);
+                var fixRequested = !unfixRequested && args.Contains("-fix");
+                // A second -fix during sign-in must respect the same desktop countdown.
+                var waitingForFix = fixRequested && _pendingStartup.HasFlag(StartupActions.HdrRequest);
+                if (fixRequested && !waitingForFix) Fix_Click(null, null);
+
+                if (args.Contains("-apply"))
+                {
+                    if (waitingForFix) _applyAfterStartupFix = true;
+                    else Apply_Click(null, null);
+                }
+                else if (args.Contains("-disable"))
+                {
+                    Disable_Click(null, null);
+                }
             }
 
             // -exit is independent of -minimize and evaluated first: if we are quitting, the window
@@ -387,62 +395,190 @@ namespace DwmLutGUI
         /// </summary>
         private void OnForwardedArguments(string[] forwarded)
         {
-            GuiDiag.Log("forwarded arguments received: " + string.Join(" ", forwarded));
-            ProcessArguments(forwarded.ToList(), false);
+            _forwardedCommands.Enqueue(forwarded);
+            DrainForwardedArguments();
         }
 
-        private const string AutostartTaskName = "DwmLutGUI_Autostart";
-
-        private void CheckAutostart()
+        private void DrainForwardedArguments()
         {
-            if (_viewModel.AutostartAsked) return;
-
-            var result = MessageBox.Show(
-                "Hi! Would you like DwmLut to start automatically with Windows?\n\nThis ensures your LUTs are applied as soon as you log in.",
-                "Autostart",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question);
-
-            if (result == System.Windows.Forms.DialogResult.Yes)
+            if (!_forwardingReady || _dispatchingForwarded) return;
+            _dispatchingForwarded = true;
+            try
             {
-                // Only remember the answer once autostart is actually in place. Recording it after a
-                // failure would leave the user believing autostart is on, with no way to revisit the
-                // question short of editing config.xml.
-                if (!SetAutostart(true)) return;
+                // A modal dialog can pump the dispatcher while a previous command is still running.
+                while (!_isExiting && _forwardedCommands.Count > 0)
+                {
+                    var next = _forwardedCommands.Dequeue();
+                    GuiDiag.Log("forwarded arguments received: " + string.Join(" ", next));
+                    ProcessArguments(next, false);
+                }
             }
-            else
+            finally
             {
-                // Answering No must also undo a task left behind by a previous install, otherwise the
-                // app keeps starting itself in direct contradiction of the choice just made.
-                SetAutostart(false);
+                _dispatchingForwarded = false;
             }
-
-            _viewModel.AutostartAsked = true;
         }
 
-        private void AutostartToggle_Click(object sender, RoutedEventArgs e)
+        private void BeginHdrStartup(bool applyRequested)
         {
-            if (_viewModel.IsBusy) return;   // a queued click from a frozen UI
+            if (_hdrStartupHandled || !RefreshStartupSelection()) return;
+            var selection = _viewModel.StartupSelection.Value;
+            if (!selection.HasFlag(StartupActions.HdrRequest)) return;
 
-            var enable = !_viewModel.AutostartEnabled;
+            _hdrStartupHandled = true;
+            _pendingStartup = StartupActions.HdrRequest;
+            if (applyRequested && selection.HasFlag(StartupActions.Lut)) _pendingStartup |= StartupActions.Lut;
+            _desktopReadyDelay = new DesktopReadyDelay(this, () => _viewModel.IsBusy || _applyOnCooldown);
+            _desktopReadyDelay.Elapsed += DesktopReadyDelay_Elapsed;
+            _desktopReadyDelay.Start();
+        }
 
+        private void DesktopReadyDelay_Elapsed(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            var delay = (DesktopReadyDelay)sender;
+            bool CheckBeforeStarting()
+            {
+                if (delay.CanStartNow()) return true;
+                // Nothing has started. Keep the pending selection and wait for a fresh interval.
+                e.Cancel = true;
+                return false;
+            }
+            try
+            {
+                if (!RefreshStartupSelection() || _pendingStartup == StartupActions.None) return;
+                if (!CheckBeforeStarting()) return;
+                if (_pendingStartup.HasFlag(StartupActions.HdrRequest) &&
+                    !_viewModel.HandleHdrStartupRequest(CheckBeforeStarting)) return;
+                // A desktop that is locked after the HDR step also vetoes the remaining LUT work.
+                // An explicit -fix -apply during the countdown can also reapply an active LUT.
+                var applyLut = _applyAfterStartupFix ? _viewModel.CanApplyLut :
+                    _pendingStartup.HasFlag(StartupActions.Lut) && _viewModel.CanApplyStartupLut;
+                if (applyLut && delay.IsUnlockedInputDesktop()) Apply_Click(null, null);
+            }
+            finally
+            {
+                if (!e.Cancel || _pendingStartup == StartupActions.None)
+                {
+                    e.Cancel = false;
+                    _pendingStartup = StartupActions.None;
+                    _applyAfterStartupFix = false;
+                    _desktopReadyDelay = null;
+                }
+            }
+        }
+
+        private void ShowStartupSelection(StartupActions selection)
+        {
+            _viewModel.StartupSelection = selection;
+            KeepPendingStartup(selection);
+        }
+
+        // Only remove work from this sign-in. Refreshing the saved preferences must
+        // never put back an action the user cancelled during the countdown.
+        private void KeepPendingStartup(StartupActions allowed)
+        {
+            _pendingStartup &= allowed;
+            if (!_pendingStartup.HasFlag(StartupActions.HdrRequest)) _applyAfterStartupFix = false;
+            if (_pendingStartup == StartupActions.None && _desktopReadyDelay != null)
+            {
+                _desktopReadyDelay.Dispose();
+                _desktopReadyDelay = null;
+            }
+        }
+
+        private bool RefreshStartupSelection()
+        {
+            try
+            {
+                ShowStartupSelection(new StartupTask().Read());
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _viewModel.StartupSelection = null;
+                GuiDiag.LogError("Read Windows startup task", ex);
+                return false;
+            }
+        }
+
+        private void FirstRunContentRendered(object sender, EventArgs e)
+        {
+            ContentRendered -= FirstRunContentRendered;
+            OfferLutStartup();
+            CheckForUpdates();
+        }
+
+        private void OfferLutStartup()
+        {
+            if (_lutStartupPromptShown || _viewModel.AutostartAsked || !IsVisible || WindowState == WindowState.Minimized)
+                return;
+            _lutStartupPromptShown = true;
+            var answer = System.Windows.MessageBox.Show(this,
+                "Would you like DwmLut to apply your assigned LUTs automatically when you sign in to Windows?\n\n" +
+                "You can select LUTs later.",
+                "LUT apply on startup", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            ChangeAutostart(StartupActions.Lut, answer == MessageBoxResult.Yes);
+        }
+
+        private void AutostartToggle_Click(object sender, RoutedEventArgs e) => ChangeAutostart(StartupActions.Lut);
+        private void HdrAutostartToggle_Click(object sender, RoutedEventArgs e) => ChangeAutostart(StartupActions.HdrRequest);
+
+        private void ChangeAutostart(StartupActions action, bool? requestedState = null)
+        {
+            if (_viewModel.IsBusy) return;
             _viewModel.AutostartOpInProgress = true;
             Cursor = System.Windows.Input.Cursors.Wait;
             try
             {
-                SetAutostart(enable);
+                var displayed = _viewModel.StartupSelection;
+                var task = new StartupTask();
+                var current = task.Read();
+                ShowStartupSelection(current);
+                var enabled = current.HasFlag(action);
+                // A Retry click or an external change refreshes the buttons before accepting an edit.
+                if (!requestedState.HasValue && (!displayed.HasValue || displayed.Value.HasFlag(action) != enabled)) return;
+                // The first-run dialog asks for a specific LUT setting. It may already match.
+                if (requestedState.HasValue && requestedState.Value == enabled)
+                {
+                    if (!enabled) StartupTask.RemoveLegacyRunEntry();
+                    _viewModel.AutostartAsked = true;
+                    return;
+                }
+                if (action == StartupActions.HdrRequest && !enabled)
+                {
+                    Cursor = null;
+                    var answer = System.Windows.MessageBox.Show(this,
+                        "Changing HDR gamma restarts Desktop Window Manager (dwm.exe). Your screen can briefly " +
+                        "go blank and the display may become unstable.\n\n" +
+                        $"To give Windows time to settle, the app waits {DesktopReadyDelay.Seconds} seconds with your local desktop unlocked and ready for input. " +
+                        "Locking the computer or switching users restarts the countdown. " +
+                        "If a LUT is already active, the app skips the HDR restart to preserve it. " +
+                        "If both startup options are on, a new LUT is applied only after " +
+                        "HDR gamma is confirmed active.\n\nDo you wish to proceed?",
+                        "Enable HDR gamma fix on startup?", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                    if (answer != MessageBoxResult.Yes) return;
+                    Cursor = System.Windows.Input.Cursors.Wait;
+                    // The confirmation may have been open while the task was edited elsewhere.
+                    task = new StartupTask();
+                    current = task.Read();
+                    ShowStartupSelection(current);
+                    if (current.HasFlag(action)) return;
+                }
+
+                task.Save(current ^ action, GetExecutablePath());
+                ShowStartupSelection(task.Read());
+                if (action == StartupActions.Lut) _viewModel.AutostartAsked = true;
+            }
+            catch (Exception ex)
+            {
+                RefreshStartupSelection();
+                MessageBox.Show("Could not change the Windows startup settings.\n\n" + ex.Message,
+                    "Windows startup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally
             {
                 Cursor = null;
                 _viewModel.AutostartOpInProgress = false;
-
-                // Re-read the task rather than assume the request succeeded: SetAutostart reports its
-                // own failures, and the button must show what actually happened.
-                _viewModel.AutostartEnabled = AutostartTaskExists();
-
-                // Using the toggle is itself an answer, so the first-run question is settled.
-                _viewModel.AutostartAsked = true;
             }
         }
 
@@ -469,129 +605,54 @@ namespace DwmLutGUI
             return loc;
         }
 
-        /// <summary>
-        /// Runs schtasks and reports whether it actually succeeded.
-        ///
-        /// UseShellExecute is false deliberately: app.manifest declares requireAdministrator, so this
-        /// process is already elevated and its child inherits that token - no re-elevation, and more
-        /// importantly we can read the exit code and the error text. The previous version launched it
-        /// through the shell and checked neither, so a failed task creation was completely invisible.
-        /// </summary>
-        private static bool RunSchtasks(string args, out string output)
-        {
-            output = string.Empty;
-            try
-            {
-                var psi = new ProcessStartInfo("schtasks", args)
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
-
-                using (var proc = Process.Start(psi))
-                {
-                    if (proc == null) return false;
-                    // schtasks emits only a line or two, so reading sequentially cannot fill the pipe.
-                    output = proc.StandardOutput.ReadToEnd() + proc.StandardError.ReadToEnd();
-                    if (!proc.WaitForExit(15000)) return false;
-                    return proc.ExitCode == 0;
-                }
-            }
-            catch (Exception ex)
-            {
-                output = ex.Message;
-                return false;
-            }
-        }
-
-        private static bool AutostartTaskExists()
-        {
-            string ignored;
-            return RunSchtasks("/query /tn \"" + AutostartTaskName + "\"", out ignored);
-        }
-
-        /// <summary>Creates or removes the autostart task. Returns true only on real success.</summary>
-        private bool SetAutostart(bool enable)
-        {
-            // Legacy Run-key entry from older versions: always cleared, the scheduled task replaced it
-            // (a Run entry would trigger a UAC prompt at every logon for a requireAdministrator app).
-            try
-            {
-                using (var key = Registry.CurrentUser.OpenSubKey(
-                           @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true))
-                {
-                    key?.DeleteValue("DwmLutGUI", false);
-                }
-            }
-            catch { }
-
-            string output;
-
-            if (!enable)
-            {
-                if (!AutostartTaskExists()) return true;   // nothing to undo
-
-                if (RunSchtasks("/delete /tn \"" + AutostartTaskName + "\" /f", out output))
-                {
-                    GuiDiag.Log("[autostart] existing task removed");
-                    return true;
-                }
-
-                GuiDiag.Log("[autostart] failed to remove task: " + output.Trim());
-                MessageBox.Show(
-                    "DwmLut is already registered to start with Windows and that entry could not be " +
-                    "removed:\n\n" + output.Trim(),
-                    "Autostart", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return false;
-            }
-
-            var action = "\"\\\"" + GetExecutablePath() + "\\\" -apply -minimize\"";
-            var user = WindowsIdentity.GetCurrent().Name;
-            var head = "/create /tn \"" + AutostartTaskName + "\" /tr " + action + " /sc onlogon";
-
-            // Most specific first, each fallback dropping a switch an older schtasks might reject, so
-            // this can never end up worse than the original command.
-            //   /ru + /it : bind the trigger to this user and use their interactive token, so no stored
-            //               password is needed (and no hidden password prompt can hang us)
-            //   /delay    : logon fires before the display topology has settled; -apply straight away
-            //               can run against monitors that are not enumerated yet
-            var candidates = new[]
-            {
-                head + " /ru \"" + user + "\" /it /rl highest /delay 0000:15 /f",
-                head + " /ru \"" + user + "\" /it /rl highest /f",
-                head + " /rl highest /f"
-            };
-
-            var lastOutput = string.Empty;
-            for (var i = 0; i < candidates.Length; i++)
-            {
-                if (RunSchtasks(candidates[i], out output))
-                {
-                    GuiDiag.Log("[autostart] task created (variant " + (i + 1) + " of " + candidates.Length + ")");
-                    return true;
-                }
-                lastOutput = output;
-                GuiDiag.Log("[autostart] variant " + (i + 1) + " failed: " + output.Trim());
-            }
-
-            MessageBox.Show(
-                "Autostart could not be enabled:\n\n" + lastOutput.Trim() +
-                "\n\nYou will be asked again next time DwmLut starts.",
-                "Autostart", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return false;
-        }
-
         private void UpdateContextMenu()
         {
+            // Refresh first so the status line and menu items use the same reading.
+            var canDisableBoth = _viewModel.CanDisableBothNow();
             _statusItem.Text = "Status: " + _viewModel.ActiveText;
 
-            var canDisable = _viewModel.IsActive && !Injector.NoDebug;
+            var pendingLut = _pendingStartup.HasFlag(StartupActions.Lut) || _applyAfterStartupFix;
+            var pendingGamma = _pendingStartup.HasFlag(StartupActions.HdrRequest);
+            var canDisable = _viewModel.CanApplyLut && (_viewModel.IsActive || pendingLut);
+            var gammaReady = _viewModel.CanEnableGammaFix || _viewModel.CanDisableGammaFix;
+            var canUnfix = _viewModel.CanDisableGammaFix || (gammaReady && pendingGamma);
 
-            _applyItem.Enabled = _viewModel.CanApply;
+            _applyItem.Enabled = _viewModel.CanApplyLut && !_applyOnCooldown;
             _disableItem.Enabled = canDisable;
+            _fixGammaItem.Enabled = _viewModel.CanEnableGammaFix;
+            _unfixGammaItem.Enabled = canUnfix;
             _disableAndExitItem.Enabled = canDisable;
+            _unfixGammaAndExitItem.Enabled = canUnfix;
+            _disableUnfixAndExitItem.Enabled = canDisableBoth;
+        }
+
+        private void ExitFromTray(bool disableLut, bool unfixGamma)
+        {
+            // The state can change while the menu is open.
+            if (_viewModel.IsBusy || (disableLut && !_viewModel.CanApply) ||
+                (unfixGamma && !(_viewModel.CanEnableGammaFix || _viewModel.CanDisableGammaFix)) ||
+                (disableLut && unfixGamma && !_viewModel.CanDisableBothNow()))
+            {
+                MessageBox.Show("The requested action is currently unavailable. Check the display status and try again.",
+                    "DwmLutGUI - Exit cancelled", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // Cancel the requested startup actions before any error dialog can run the timer.
+            if (unfixGamma) KeepPendingStartup(StartupActions.Lut);
+            if (disableLut && !DisableLut(cancelStartup: true)) return;
+
+            Cursor = System.Windows.Input.Cursors.Wait;
+            try
+            {
+                if (!_viewModel.TryFinishTrayExit(disableLut, unfixGamma)) return;
+            }
+            finally
+            {
+                Cursor = null;
+            }
+            _isExiting = true; // Closing must exit rather than hide the window.
+            Close();
         }
 
         private static string BrowseLuts(string folder)
@@ -607,80 +668,57 @@ namespace DwmLutGUI
             return result == true ? dlg.FileName : null;
         }
 
+        [DataContract]
+        private sealed class GitHubRelease
+        {
+            [DataMember(Name = "tag_name")]
+            public string TagName { get; set; }
+        }
+
         private void CheckForUpdates()
         {
+            const string latestReleaseApi = "https://api.github.com/repos/GianSegugio/dwm_lut_is_back/releases/latest";
+            const string releasesPage = "https://github.com/GianSegugio/dwm_lut_is_back/releases";
+
             Task.Run(() =>
             {
                 try
                 {
-                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072; // TLS 1.2 + 1.3
+                    var currentVersion = Assembly.GetExecutingAssembly().GetName().Version;
+                    string latestTag;
                     using (var client = new WebClient())
                     {
-                        string content = client.DownloadString("https://raw.githubusercontent.com/zkippp/dwm_lut_fixed/master/README.md");
-                        var match = Regex.Match(content, @"Current Version: ([v\d\.\w_]+)");
-                        if (match.Success)
+                        client.Headers[HttpRequestHeader.UserAgent] = "DwmLutGUI/" + currentVersion;
+                        client.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
+                        using (var response = client.OpenRead(latestReleaseApi))
                         {
-                            string latestTag = match.Groups[1].Value;
-                            string remoteVerStr = latestTag.TrimStart('v').Split('_')[0];
-                            
-                            if (Version.TryParse(remoteVerStr, out Version remoteVersion))
-                            {
-                                if (remoteVersion > Assembly.GetExecutingAssembly().GetName().Version)
-                                {
-                                    Dispatcher.Invoke(() =>
-                                    {
-                                        var result = System.Windows.MessageBox.Show(
-                                            $"A new version is available: {latestTag}\n\nWould you like to download it now?",
-                                            "Update Available",
-                                            System.Windows.MessageBoxButton.YesNo,
-                                            System.Windows.MessageBoxImage.Information);
-
-                                        if (result == System.Windows.MessageBoxResult.Yes)
-                                        {
-                                            Process.Start(new ProcessStartInfo($"https://github.com/zkippp/dwm_lut_fixed/releases/tag/{latestTag}") { UseShellExecute = true });
-                                        }
-                                    });
-                                }
-                            }
+                            var serializer = new DataContractJsonSerializer(typeof(GitHubRelease));
+                            latestTag = ((GitHubRelease)serializer.ReadObject(response))?.TagName;
                         }
                     }
+
+                    if (string.IsNullOrWhiteSpace(latestTag)) return;
+                    var versionText = latestTag.Trim().TrimStart('v', 'V').Split('_')[0];
+                    if (!Version.TryParse(versionText, out var releaseVersion) || releaseVersion <= currentVersion)
+                        return;
+
+                    Dispatcher.Invoke(() =>
+                    {
+                        var result = System.Windows.MessageBox.Show(
+                            $"A new version is available: {latestTag}\n\nWould you like to download it now?",
+                            "Update Available",
+                            System.Windows.MessageBoxButton.YesNo,
+                            System.Windows.MessageBoxImage.Information);
+
+                        if (result == System.Windows.MessageBoxResult.Yes)
+                            Process.Start(new ProcessStartInfo(releasesPage) { UseShellExecute = true });
+                    });
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    GuiDiag.LogError(nameof(CheckForUpdates), ex);
+                }
             });
-        }
-
-        /// <summary>
-        /// Pushes the persisted gamma value into the dropdown without letting WPF's own selection
-        /// bookkeeping write anything back (hence no SelectedItem binding).
-        /// </summary>
-        private void SyncGammaComboFromModel()
-        {
-            var value = _viewModel.SelectedGammaValue;
-            if (GammaValueCombo.ItemsSource == null)
-            {
-                GammaValueCombo.ItemsSource = _viewModel.GammaFixValues;
-            }
-
-            GammaValueCombo.SelectedItem = value;
-
-            // The first item is what WPF tends to fall back to when a selection can't be resolved;
-            // if it did that, the value on screen would disagree with the value that will be applied.
-            if (!Equals(GammaValueCombo.SelectedItem, value))
-            {
-                GuiDiag.Log("gamma dropdown could not display " + value.ToString("0.0"));
-            }
-        }
-
-        /// <summary>
-        /// Persists a gamma value the user actually picked. A closed dropdown never changes on its
-        /// own, so this is the only write-back path.
-        /// </summary>
-        private void GammaValueCombo_DropDownClosed(object sender, EventArgs e)
-        {
-            if (GammaValueCombo.SelectedItem is double picked)
-            {
-                _viewModel.SelectedGammaValue = picked;
-            }
         }
 
         private void GammaFixOn_Click(object sender, RoutedEventArgs e)
@@ -779,17 +817,30 @@ namespace DwmLutGUI
 
         private void Disable_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel != null && _viewModel.IsBusy) return;
+            DisableLut(cancelStartup: true);
+        }
+
+        private bool DisableLut(bool cancelStartup = false)
+        {
+            if (cancelStartup)
+            {
+                // A temporary unload while switching LUTs must keep these requests.
+                _applyAfterStartupFix = false;
+                KeepPendingStartup(StartupActions.HdrRequest);
+            }
+            if (_viewModel != null && _viewModel.IsBusy) return false;
 
             try
             {
                 _viewModel.Uninject();
                 CloseCompositionBlockers();
                 RedrawScreens();
+                return true;
             }
             catch (Exception x)
             {
                 MessageBox.Show(x.Message);
+                return false;
             }
         }
 
@@ -829,6 +880,18 @@ namespace DwmLutGUI
                 Thread.Sleep(100);
                 _applyOnCooldown = false;
             });
+        }
+
+        private void Fix_Click(object sender, RoutedEventArgs e)
+        {
+            _viewModel.EnableGammaFix();
+        }
+
+        private void Unfix_Click(object sender, RoutedEventArgs e)
+        {
+            // A separately enabled LUT startup action still uses the desktop timer.
+            KeepPendingStartup(StartupActions.Lut);
+            GammaFixOff_Click(sender, e);
         }
 
         private static void RedrawScreens()
@@ -1106,7 +1169,8 @@ namespace DwmLutGUI
         private void ReapplyIfActive()
         {
             if (!_viewModel.IsActive) return;
-            Disable_Click(null, null);
+            // A temporary unload while switching LUTs is not a request to cancel startup.
+            DisableLut();
             Apply_Click(null, null);
         }
 
@@ -1136,12 +1200,6 @@ namespace DwmLutGUI
             monitor.HdrLutPath = monitor.HdrLuts.FirstOrDefault() ?? "None";
         }
 
-        private void ApplyDarkMode()
-        {
-            IntPtr hwnd = new WindowInteropHelper(this).EnsureHandle();
-            int useDarkMode = 1;
-            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDarkMode, sizeof(int));
-        }
     }
 
     // Shows just the file name of a LUT path in the LUT combo boxes; the bound value stays the full path.

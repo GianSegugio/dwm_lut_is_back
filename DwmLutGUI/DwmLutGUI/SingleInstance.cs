@@ -4,123 +4,245 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace DwmLutGUI
 {
-    /// <summary>
-    /// Hands the command line of a second launch to the instance that is already running.
-    ///
-    /// Only one instance may exist, because it owns the injected DLL and the tray icon. But simply
-    /// refusing a second launch made the documented automation flags (-apply / -disable / -minimize
-    /// / -exit) unusable: with autostart enabled there is almost always an instance sitting in the
-    /// tray, so a script calling `DwmLutGUI.exe -apply` only ever got "Already running!" - a modal
-    /// dialog with nobody there to dismiss it, which blocks the launch indefinitely.
-    ///
-    /// A named pipe is used rather than a window message because the running instance is normally
-    /// hidden in the tray, which makes its window handle awkward to discover reliably.
-    /// </summary>
-    internal static class SingleInstance
+    internal enum InstanceLaunch { Primary, Forwarded, AlreadyRunning, Failed }
+
+    /// <summary>Elects the GUI for this Windows session and receives its forwarded command lines.</summary>
+    internal sealed class SingleInstance : IDisposable
     {
-        // Scoped to the session: two users logged on at once each get their own instance and must
-        // not be able to drive each other's.
-        private static string PipeName
+        private const int LaunchTimeoutMs = 60000;
+        private const int ConnectSliceMs = 500;
+        private readonly Mutex _owner;
+        private readonly string _pipeName;
+        private readonly object _pipeLock = new object();
+        private NamedPipeServerStream _activePipe;
+        private readonly CancellationTokenSource _stop = new CancellationTokenSource();
+        private Thread _listener;
+        private bool _ownsMutex;
+        private volatile bool _stopping;
+        private const int TokenSessionId = 12;
+        private const int MaxPayloadBytes = 128 * 1024;
+        private static readonly SecurityIdentifier InteractiveUsers =
+            new SecurityIdentifier(WellKnownSidType.InteractiveSid, null);
+
+        [DllImport("advapi32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass,
+            out int sessionId, int bufferLength, out int returnedLength);
+
+        internal SingleInstance(string applicationName)
         {
-            get
-            {
-                using (var self = Process.GetCurrentProcess())
-                {
-                    return "DwmLutGUI_args_" + self.SessionId;
-                }
-            }
+            using (var process = Process.GetCurrentProcess())
+                _pipeName = applicationName + "_args_" + process.SessionId;
+            _owner = new Mutex(false, @"Local\" + applicationName + "_Instance");
         }
 
-        private static Thread _listener;
-        private static volatile bool _stopping;
-
-        /// <summary>
-        /// Sends the arguments to the running instance. Best-effort: a failure here simply means the
-        /// second launch does nothing, which is no worse than the behaviour it replaces.
-        /// </summary>
-        public static bool SendToRunningInstance(IEnumerable<string> args)
+        // Called once on the WPF startup thread. The same thread releases the mutex at exit.
+        internal InstanceLaunch StartOrForward(string[] args)
         {
-            try
+            var elapsed = Stopwatch.StartNew();
+            while (elapsed.ElapsedMilliseconds < LaunchTimeoutMs)
             {
-                using (var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
-                {
-                    // Short timeout: the other instance may still be starting up, but a script must
-                    // never be left hanging.
-                    client.Connect(3000);
+                try { _ownsMutex = _owner.WaitOne(0); }
+                catch (AbandonedMutexException) { _ownsMutex = true; }
+                if (_ownsMutex) return InstanceLaunch.Primary;
+                if (args.Length == 0) return InstanceLaunch.AlreadyRunning;
 
-                    using (var writer = new StreamWriter(client))
+                using (var client = new NamedPipeClientStream(".", _pipeName, PipeDirection.Out,
+                           PipeOptions.None, TokenImpersonationLevel.Identification))
+                {
+                    try { client.Connect(ConnectSliceMs); }
+                    catch (TimeoutException)
                     {
-                        foreach (var arg in args)
-                        {
-                            writer.WriteLine(arg);
-                        }
-                        writer.Flush();
+                        // The owner can still be initializing or exiting. No data has been sent.
+                        continue;
                     }
-                }
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+                    catch (IOException ex) when (IsClosingPipe(ex))
+                    {
+                        Thread.Sleep(25);
+                        continue;
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        GuiDiag.LogError("Connect to the session instance", ex);
+                        return InstanceLaunch.Failed;
+                    }
 
-        /// <summary>
-        /// Starts listening for forwarded arguments. <paramref name="handler"/> is invoked with the
-        /// received arguments; the caller is responsible for marshalling to the UI thread.
-        /// </summary>
-        public static void StartListener(Action<string[]> handler)
-        {
-            if (handler == null || _listener != null) return;
-
-            _listener = new Thread(() =>
-            {
-                while (!_stopping)
-                {
+                    // Once connected, never replay a possibly delivered command after a write error.
+                    var send = Task.Run(() => WriteArguments(client, args));
                     try
                     {
-                        using (var server = new NamedPipeServerStream(
-                                   PipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte))
-                        {
-                            server.WaitForConnection();
-                            if (_stopping) return;
-
-                            using (var reader = new StreamReader(server))
-                            {
-                                var payload = reader.ReadToEnd() ?? string.Empty;
-                                var args = payload
-                                    .Split('\n')
-                                    .Select(line => line.Trim('\r'))
-                                    .Where(line => line.Length > 0)
-                                    .ToArray();
-
-                                if (args.Length > 0) handler(args);
-                            }
-                        }
+                        var remaining = Math.Max(0, LaunchTimeoutMs - (int)elapsed.ElapsedMilliseconds);
+                        return send.Wait(remaining) ? InstanceLaunch.Forwarded : InstanceLaunch.Failed;
                     }
-                    catch
+                    catch (AggregateException ex)
                     {
-                        // A malformed or aborted connection must never take the listener down with
-                        // it - back off briefly and keep serving.
-                        Thread.Sleep(200);
+                        GuiDiag.LogError("Forward session arguments", ex.GetBaseException());
+                        return InstanceLaunch.Failed;
                     }
                 }
-            })
-            {
-                IsBackground = true,   // never keeps the process alive
-                Name = "DwmLutGUI single-instance listener"
-            };
+            }
+            return InstanceLaunch.Failed;
+        }
 
+        private static bool IsClosingPipe(IOException error)
+        {
+            // A server can close after WaitNamedPipe but before CreateFile opens the client.
+            // FILE_NOT_FOUND, BROKEN_PIPE, PIPE_BUSY, NO_DATA and PIPE_NOT_CONNECTED.
+            int code = error.HResult & 0xffff;
+            return code == 2 || code == 109 || code == 231 || code == 232 || code == 233;
+        }
+
+        private static void WriteArguments(NamedPipeClientStream client, string[] args)
+        {
+            using (var writer = new StreamWriter(client))
+            {
+                foreach (var arg in args)
+                {
+                    // A quoted newline cannot be an exact flag. Keep the one-flag-per-line format.
+                    if (arg.IndexOf('\r') >= 0 || arg.IndexOf('\n') >= 0) continue;
+                    writer.WriteLine(arg);
+                }
+                writer.Flush();
+                // Keep the client connected until the reader has consumed the bytes, even on a cold launch.
+                client.WaitForPipeDrain();
+            }
+        }
+
+        // Register early. The window queues received batches until its startup actions have finished.
+        internal void StartListener(Action<string[]> handler)
+        {
+            if (handler == null) throw new ArgumentNullException(nameof(handler));
+            lock (_pipeLock)
+            {
+                if (!_ownsMutex || _stopping || _listener != null)
+                    throw new InvalidOperationException("The session listener cannot be started.");
+                _activePipe = OpenPipe();
+            }
+            _listener = new Thread(() => Listen(handler))
+            {
+                IsBackground = true,
+                Name = "DwmLutGUI session listener"
+            };
             _listener.Start();
         }
 
-        public static void Stop()
+        private NamedPipeServerStream OpenPipe()
         {
-            _stopping = true;
+            return new NamedPipeServerStream(_pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+        }
+
+        private void Listen(Action<string[]> handler)
+        {
+            while (!_stopping)
+            {
+                try
+                {
+                    NamedPipeServerStream server;
+                    lock (_pipeLock)
+                    {
+                        if (_stopping) return;
+                        server = _activePipe ?? (_activePipe = OpenPipe());
+                    }
+                    string[] args;
+                    try
+                    {
+                        server.WaitForConnectionAsync(_stop.Token).GetAwaiter().GetResult();
+                        args = ReadVerifiedArguments(server, _stop.Token);
+                    }
+                    finally
+                    {
+                        lock (_pipeLock)
+                        {
+                            server.Dispose();
+                            _activePipe = null;
+                        }
+                    }
+                    if (args.Length > 0 && !_stopping) handler(args);
+                }
+                catch (Exception ex)
+                {
+                    if (_stopping) return;
+                    GuiDiag.LogError("Receive forwarded arguments", ex);
+                    Thread.Sleep(100);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_pipeLock)
+            {
+                if (_stopping) return;
+                _stopping = true;
+                _stop.Cancel();
+                _activePipe?.Dispose();
+            }
+            _listener?.Join();
+            _stop.Dispose();
+            if (_ownsMutex) _owner.ReleaseMutex();
+            _owner.Dispose();
+        }
+
+        private static string[] ReadVerifiedArguments(NamedPipeServerStream server, CancellationToken stop)
+        {
+            using (var self = WindowsIdentity.GetCurrent())
+            using (var process = Process.GetCurrentProcess())
+            using (var payload = new MemoryStream())
+            {
+                var user = self.User;
+                var session = process.SessionId;
+                if (user == null || session == 0) return Array.Empty<string>();
+
+                var buffer = new byte[4096];
+                int count;
+                while ((count = server.ReadAsync(buffer, 0, buffer.Length, stop).GetAwaiter().GetResult()) > 0)
+                {
+                    // Windows associates the client security context with the last pipe read.
+                    if (payload.Length + count > MaxPayloadBytes || !IsExpectedSender(server, user, session))
+                    {
+                        GuiDiag.Log("Rejected unverified or oversized forwarded arguments.");
+                        return Array.Empty<string>();
+                    }
+                    payload.Write(buffer, 0, count);
+                }
+
+                payload.Position = 0;
+                using (var reader = new StreamReader(payload))
+                {
+                    return reader.ReadToEnd().Split('\n')
+                        .Select(line => line.Trim('\r'))
+                        .Where(line => line.Length > 0)
+                        .ToArray();
+                }
+            }
+        }
+
+        private static bool IsExpectedSender(NamedPipeServerStream server, SecurityIdentifier user, int session)
+        {
+            var allowed = false;
+            server.RunAsClient(() =>
+            {
+                // Identification only. Dispatch happens after the client token is out of scope.
+                using (var caller = WindowsIdentity.GetCurrent(true))
+                {
+                    if (caller == null || !user.Equals(caller.User)) return;
+                    var principal = new WindowsPrincipal(caller);
+                    allowed = principal.IsInRole(WindowsBuiltInRole.Administrator) &&
+                        principal.IsInRole(InteractiveUsers) &&
+                        GetTokenInformation(caller.AccessToken, TokenSessionId, out var callerSession,
+                            sizeof(int), out var length) && length == sizeof(int) && callerSession == session;
+                }
+            });
+            return allowed;
         }
     }
 }

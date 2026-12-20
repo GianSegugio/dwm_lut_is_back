@@ -3,7 +3,48 @@
 ## Note on environment tuning
 
 Since the switch to the Windows 11 Germanium Platform, DWM internals got updated and [lauralex/dwm_lut](https://github.com/lauralex/dwm_lut) was not working anymore. As for [ed1ii/dwm_lut_fixed](https://github.com/ed1ii/dwm_lut_fixed) it was developed to bring support up to 25H2 (Canary), but newer 25H2 builds broke DwmLut again.  
-This version of DwmLut is tuned for the `dwmcore.dll` builds listed in [SUPPORTED_VERSIONS.txt](SUPPORTED_VERSIONS.txt), ImageBase `0x180000000`. All signatures/offsets are valid for those binaries, thus the tool is not guaranteed to work on 25H2 builds prior 26200.8246 for which LUT application is skipped entirely as a safety measure. Support for remaining legacy versions has been kept but not evaluated.
+This version of DwmLut is tuned for the `dwmcore.dll` builds listed in [SUPPORTED_VERSIONS.txt](SUPPORTED_VERSIONS.txt), ImageBase `0x180000000`. All signatures/offsets are valid for those binaries, thus the tool is not guaranteed to work on 25H2 builds prior 26200.8246 for which LUT application is skipped entirely as a safety measure. Windows 11 21H2 build `22000.1880` was also tested on hardware. Support for remaining legacy versions has been kept but not evaluated.
+
+---
+---
+
+## v1.2.5
+
+### Windows sign-in
+
+- Added **HDR gamma fix on startup** alongside **LUT apply on startup**. Either option can run alone. Both share one scheduled task for the Windows account.
+- LUT-only startup keeps its 15-second logon delay. With HDR startup enabled, the GUI waits for 30 continuous seconds on the signed-in user’s unlocked local desktop. Enabling this option asks for confirmation because restarting Desktop Window Manager (DWM) can briefly blank the screen or cause display instability.
+- If both options are enabled, the GUI checks HDR gamma first and applies a configured LUT only after gamma is confirmed active. An already-active LUT is preserved. An unknown live state or an unsuccessful gamma change stops the sequence.
+- Compositor operations target the GUI’s Windows session. After a restart, the GUI waits for the replacement compositor and checks the live gamma state. The status bar reports LUT and HDR gamma activity separately and includes the outcome of an HDR sign-in request.
+
+### GUI and updates
+
+- On a fresh configuration, the first visible launch offers LUT startup even with no LUT assigned. **LUT toggle hotkey** defaults to **None**. Existing valid hotkeys are kept.
+- Added **Reflect OS**, **Dark** and **Light** under the hotkey selector. The main and About windows update immediately. The selection is saved as `theme_mode` in `config.xml`. A missing file or attribute defaults to **Reflect OS**, which follows the Windows app color setting.
+- The GUI remembers the selected gamma target across launches.
+- Before changing HDR gamma, the GUI checks both the gamma and LUT states. It skips the change if either state is unknown and rechecks an active LUT before restarting DWM.
+- Closing and reopening the GUI in the same Windows session preserves the six-second DWM restart cooldown.
+- Moved the update check from ed1ii fork’s README to this project’s latest GitHub release. The GUI compares the release tag with the version embedded in `DwmLutGUI.exe`. The assembly and file versions have been corrected from `1.0.8.0` to `1.2.5.0`. Choosing **Yes** opens the project releases page.
+- Added **Fix HDR gamma** and **Unfix HDR gamma** tray commands.
+- Added **Unfix HDR gamma and exit** and **Disable LUT, unfix HDR gamma and exit** tray commands. The combined command is available only when both corrections are active. It disables LUTs first. All three tray commands that turn off corrections before exiting now verify the result. If an operation fails or the GUI cannot confirm that a requested correction is off, it reports the problem and stays open.
+
+### Command line and Windows sessions
+
+- Added `-fix` and `-unfix` to turn the HDR gamma fix on and off. `-fix` uses the selected gamma target. If both flags are present, `-unfix` takes precedence.
+- During the HDR sign-in countdown, `-fix -apply` waits for the unlocked desktop and confirmation that gamma is active before applying the LUT. `-unfix` cancels the HDR step and this extra LUT request. A LUT scheduled through **LUT apply on startup** keeps its original countdown.
+- `-disable` and the **Disable** button cancel any pending LUT application for this sign-in. Use `-unfix -disable` to cancel both pending actions without changing the saved startup options.
+- Users signed in to separate Windows sessions can now keep DwmLut open at the same time. Each session has its own tray icon.
+- Fixed a race when two copies started together in one session. One opens the GUI and the other forwards its arguments. The GUI queues incoming commands until it finishes loading.
+- The GUI checks the sender’s Windows account, session and administrator rights before processing forwarded commands. The second launch returns exit code `1` if forwarding fails or times out.
+- Coordinated access to `config.xml` and temporary LUT files across sessions. Users running DwmLut from the same directory still share its configuration file.
+
+### DWM compatibility
+
+- Added a dedicated `DwmProfile` for Windows 11 26H2 build `26300.10248` (`dwmcore.dll` `10.0.26100.10248`).
+
+### LUT rendering
+
+- Fixed overexposure that could appear after switching HDR → SDR → HDR with equally sized SDR and HDR LUTs. The renderer now updates each output’s shared shader constant buffer whenever the LUT size or the SDR/HDR mode changes.
 
 ---
 ---
@@ -399,4 +440,4 @@ Windows composites SDR content into the HDR (scRGB) space using the **piecewise 
 
 ---
 
-*Last updated: 9 November 2026*
+*Last updated: 19 December 2026*

@@ -246,7 +246,9 @@ struct OutputRes {
 	struct RtvEntry { ID3D11Texture2D* key = nullptr; ComPtr<ID3D11RenderTargetView> rtv; };
 	RtvEntry rtvCache[8];
 	int rtvCount = 0;
-	int lastLutSize[2] = {-1, -1};
+	// SDR and HDR draws share one constant buffer per output. Cache the last pair written to it.
+	int lastCbLutSize = -1;
+	bool lastCbHdr = false;
 	int sightings = 0;                            // transient-plane debounce
 	std::atomic<bool> ready{false};
 
@@ -490,6 +492,38 @@ struct DwmProfile
 // NOTE: signatures are embedded by value, so builds that share the same patterns repeat those bytes.
 static const DwmProfile g_dwmProfiles[] = {
 	// --- add newer dwmcore builds ABOVE (most-recent first) ---
+
+	// Windows 11 26H2 (reported OS 26300.10248) - dwmcore 10.0.26100.10248
+	// Statically checked against the supplied x64 binary; live validation pending.
+	// All five 9818 signatures still match uniquely. Desktop clip box remains 0x7648;
+	// backbuffer getter slots remain 24 -> 19. The standalone vector erase call (+0x46)
+	// and device-lock LEA (+0x09) are unchanged; diagnostic vector globals have moved.
+	{
+		DWM_VER(26100, 10248),
+		{   // AOB signatures (inline)
+			// COverlayContext::Present (same signature as 9818)
+			{ 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C,
+			  0x24, 0xF9, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, '?', '?', '?', '?',
+			  0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0xEF, 0x4C, 0x8B, 0x6D, '?', 0x48, 0x8B, 0xF9 }, 46,
+			// COverlayContext::OverlaysEnabled
+			{ 0x83, 0x3D, '?', '?', '?', '?', 0x05, 0x74, 0x09, 0x83, 0x79, 0x28, 0x01, 0x0F, 0x97, 0xC0,
+			  0xC3 }, 17,
+			// COverlayContext::IsCandidateDirectFlipCompatible
+			{ 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48,
+			  0x89, 0x78, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x33, 0xDB }, 27,
+			// CDeviceManager::ProcessDeviceLost (identification only)
+			{ 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x68, 0x18, 0x48, 0x89, 0x48, 0x08, 0x56,
+			  0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x0F, 0x57, 0xC0, 0x48, 0x8D, 0x0D, '?', '?', '?',
+			  '?' }, 33,
+			// CDeviceManager::DeleteUnusedDevices (lock LEA +0x09, standalone erase call +0x46)
+			{ 0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x0D, '?', '?', '?', '?',
+			  0x48, 0xFF, 0x15, '?', '?', '?', '?', 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x4C, 0x8B, 0x05, '?',
+			  '?', '?', '?', 0x32, 0xD2 }, 37,
+		},
+		0x7648, 0x44FFB8, 0x44FFC0, 0x10, 0x458, 0x08, 0x46,  // clipBox, vecFirst, vecLast, stride, flag, refcnt, eraseCall
+		TeardownPath::EraseHook, 0x09,              // standalone vector erase; deviceLockLeaOffset
+		true                                       // overlaysEnabledThunk
+	},
 
 	// Windows 11 25H2 (OS 26200.9818) - dwmcore 10.0.26100.9818
 	// Statically checked against the supplied x64 binary; live validation pending.
@@ -1356,7 +1390,9 @@ static void BuildOutputRes(OutputRes* o, ID3D11Device* dev, int index, UINT w, U
 	{
 		for (int i = 0; i < o->rtvCount; i++) { o->rtvCache[i].rtv.Reset(); o->rtvCache[i].key = nullptr; }
 		o->rtvCount = 0;
-		for (int i = 0; i < 2; i++) { o->scratch[i].Reset(); o->scratchSrv[i].Reset(); o->scratchDesc[i] = {}; o->lastLutSize[i] = -1; }
+		for (int i = 0; i < 2; i++) { o->scratch[i].Reset(); o->scratchSrv[i].Reset(); o->scratchDesc[i] = {}; }
+		o->lastCbLutSize = -1;
+		o->lastCbHdr = false;
 		o->ownerDevice = dev;
 
 		D3D11_BUFFER_DESC vb = {};
@@ -1618,14 +1654,16 @@ bool RenderLUT(void* self, ID3D11Texture2D* backBuffer, struct tagRECT* rects, i
 	ctx->PSSetShaderResources(1, 1, &lutSrv);
 	ctx->PSSetShaderResources(2, 1, &srv2);
 
-	if (o->lastLutSize[index] != lut->size)
+	const bool isHdr = (index == 1);
+	if (o->lastCbLutSize != lut->size || o->lastCbHdr != isHdr)
 	{
-		int cdata[4] = { lut->size, index == 1, 0, 0 };
+		int cdata[4] = { lut->size, isHdr ? 1 : 0, 0, 0 };
 		D3D11_MAPPED_SUBRESOURCE mr;
 		if (FAILED(ctx->Map(o->constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mr))) return false;
 		memcpy(mr.pData, cdata, sizeof(cdata));
 		ctx->Unmap(o->constantBuffer.Get(), 0);
-		o->lastLutSize[index] = lut->size;
+		o->lastCbLutSize = lut->size;
+		o->lastCbHdr = isHdr;
 	}
 	ID3D11Buffer* cbuf = o->constantBuffer.Get();
 	ctx->PSSetConstantBuffers(0, 1, &cbuf);

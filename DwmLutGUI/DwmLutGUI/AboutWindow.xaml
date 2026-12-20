@@ -9,7 +9,7 @@
         ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         SnapsToDevicePixels="True"
-        Background="{StaticResource BackgroundBrush}">
+        Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource ForegroundBrush}">
     <StackPanel Margin="6">
         <TextBlock FontSize="15" FontWeight="Bold" HorizontalAlignment="Center" TextAlignment="Center">
             DwmLut Is Back by mattaja
