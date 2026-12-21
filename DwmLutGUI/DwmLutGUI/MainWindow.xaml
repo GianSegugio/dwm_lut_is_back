@@ -105,6 +105,17 @@
                         IsEnabled="{Binding CanDisableGammaFix}" Click="GammaFixOff_Click"
                         ToolTip="Turn off HDR gamma correction. This restarts Desktop Window Manager and can briefly blank the screen." />
 
+                <StackPanel Grid.Row="2" Grid.Column="0" Orientation="Horizontal"
+                            HorizontalAlignment="Left" Margin="0,0,12,6"
+                            DataContext="{Binding Updates}">
+                    <TextBlock x:Name="UpdatesCheckLabel" Text="Updates check:" VerticalAlignment="Center"
+                               MinWidth="{Binding ActualWidth, ElementName=HotkeyLabel}" Margin="0,0,6,0"
+                               ToolTip="Choose how often DwmLutGUI checks GitHub for a new release." />
+                    <ComboBox ItemsSource="{Binding Options}" SelectedItem="{Binding Frequency, Mode=TwoWay}"
+                              MinWidth="110" VerticalAlignment="Center"
+                              AutomationProperties.LabeledBy="{Binding ElementName=UpdatesCheckLabel}"
+                              ToolTip="At launch checks when the GUI starts. Daily and weekly checks also run in the tray. Never turns off update checks." />
+                </StackPanel>
                 <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding AutostartLabel}"
                            VerticalAlignment="Center" TextAlignment="Right" Margin="0,0,6,6"
                            ToolTip="Shows whether the assigned LUTs will be applied at Windows sign-in." />

@@ -14,9 +14,6 @@ using System.Windows.Input;
 using Microsoft.Win32;
 using System.Windows.Interop;
 using System.Runtime.InteropServices;
-using System.Runtime.Serialization;
-using System.Runtime.Serialization.Json;
-using System.Net;
 using ContextMenu = System.Windows.Forms.ContextMenu;
 using MenuItem = System.Windows.Forms.MenuItem;
 using MessageBox = System.Windows.Forms.MessageBox;
@@ -38,7 +35,16 @@ namespace DwmLutGUI
         private DesktopReadyDelay _desktopReadyDelay;
         // Active composition-blocker overlays, keyed by monitor origin "X,Y". One per monitor that is
         // BOTH LUT-active AND currently covered by a fullscreen app.
-        private readonly Dictionary<string, OverlayWindow> _blockers = new Dictionary<string, OverlayWindow>();
+        private sealed class Blocker
+        {
+            public OverlayWindow Window;
+            public IntPtr Target;
+            public int Attempts;
+            public long RetryAt;
+        }
+
+        private readonly Dictionary<string, Blocker> _blockers = new Dictionary<string, Blocker>();
+        private readonly Stopwatch _blockerClock = Stopwatch.StartNew();
         private System.Windows.Threading.DispatcherTimer _blockerTimer;
 
         // --- Composition-blocker monitor enumeration in TRUE physical pixels ---
@@ -66,34 +72,16 @@ namespace DwmLutGUI
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] private static extern IntPtr GetDesktopWindow();
+        [DllImport("user32.dll")] private static extern IntPtr GetTopWindow(IntPtr parent);
+        [DllImport("user32.dll", EntryPoint = "GetWindow", ExactSpelling = true)]
+        private static extern IntPtr GetWindowInOrder(IntPtr hwnd, uint command);
+        private const uint GW_HWNDNEXT = 2;
         [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute", ExactSpelling = true)]
+        private static extern int DwmGetFrameBounds(IntPtr hwnd, int attribute, out RECT bounds, int size);
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         private const int DWMWA_CLOAKED = 14;
-
-        // --- Lightweight Apply-path trace (diagnoses the rare "LUT wipes in on cursor movement" issue) ---
-        // Writes to %TEMP%\dwmlut_apply.log. Flip EnableApplyDiag to true to re-enable when investigating.
-        private const bool EnableApplyDiag = false;
-
-        private static class ApplyDiag
-        {
-            private static readonly object Lock = new object();
-            private static readonly string LogPath =
-                System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dwmlut_apply.log");
-            private static readonly System.Diagnostics.Stopwatch Sw = new System.Diagnostics.Stopwatch();
-
-            public static void Mark() { if (EnableApplyDiag) Sw.Restart(); }
-
-            public static void Log(string msg)
-            {
-                if (!EnableApplyDiag) return;
-                try
-                {
-                    var line = "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] [+" +
-                               Sw.ElapsedMilliseconds.ToString().PadLeft(5) + "ms] " + msg + "\r\n";
-                    lock (Lock) System.IO.File.AppendAllText(LogPath, line);
-                }
-                catch { /* diagnostics must never disturb the app */ }
-            }
-        }
+        private static readonly int RectBytes = Marshal.SizeOf<RECT>();
 
         // Enumerate TRUE physical monitor rects (per-monitor-v2 context) on a throwaway thread, so the UI
         // thread's DPI awareness is never touched (changing it disturbs WPF's redraw on scaled monitors).
@@ -244,12 +232,14 @@ namespace DwmLutGUI
                 else
                 {
                     if (!_viewModel.StartupSelection.HasValue) RefreshStartupSelection();
-                    CheckForUpdates();
+                    _viewModel.Updates.Start();
                 }
 
                 // Deliver early requests after the window has finished its initial startup actions.
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    // A plain tray exit leaves the LUT loaded. Resume monitoring when reopening.
+                    if (!_isExiting && _viewModel.IsActive && _blockerTimer == null) StartCompositionBlockers();
                     _forwardingReady = true;
                     DrainForwardedArguments();
                 }));
@@ -324,6 +314,7 @@ namespace DwmLutGUI
 
         protected override void OnClosed(EventArgs e)
         {
+            _viewModel?.Updates.Stop();
             KeepPendingStartup(StartupActions.None);
             base.OnClosed(e);
         }
@@ -505,7 +496,7 @@ namespace DwmLutGUI
         {
             ContentRendered -= FirstRunContentRendered;
             OfferLutStartup();
-            CheckForUpdates();
+            if (!_isExiting) _viewModel.Updates.Start();
         }
 
         private void OfferLutStartup()
@@ -668,59 +659,6 @@ namespace DwmLutGUI
             return result == true ? dlg.FileName : null;
         }
 
-        [DataContract]
-        private sealed class GitHubRelease
-        {
-            [DataMember(Name = "tag_name")]
-            public string TagName { get; set; }
-        }
-
-        private void CheckForUpdates()
-        {
-            const string latestReleaseApi = "https://api.github.com/repos/GianSegugio/dwm_lut_is_back/releases/latest";
-            const string releasesPage = "https://github.com/GianSegugio/dwm_lut_is_back/releases";
-
-            Task.Run(() =>
-            {
-                try
-                {
-                    var currentVersion = Assembly.GetExecutingAssembly().GetName().Version;
-                    string latestTag;
-                    using (var client = new WebClient())
-                    {
-                        client.Headers[HttpRequestHeader.UserAgent] = "DwmLutGUI/" + currentVersion;
-                        client.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
-                        using (var response = client.OpenRead(latestReleaseApi))
-                        {
-                            var serializer = new DataContractJsonSerializer(typeof(GitHubRelease));
-                            latestTag = ((GitHubRelease)serializer.ReadObject(response))?.TagName;
-                        }
-                    }
-
-                    if (string.IsNullOrWhiteSpace(latestTag)) return;
-                    var versionText = latestTag.Trim().TrimStart('v', 'V').Split('_')[0];
-                    if (!Version.TryParse(versionText, out var releaseVersion) || releaseVersion <= currentVersion)
-                        return;
-
-                    Dispatcher.Invoke(() =>
-                    {
-                        var result = System.Windows.MessageBox.Show(
-                            $"A new version is available: {latestTag}\n\nWould you like to download it now?",
-                            "Update Available",
-                            System.Windows.MessageBoxButton.YesNo,
-                            System.Windows.MessageBoxImage.Information);
-
-                        if (result == System.Windows.MessageBoxResult.Yes)
-                            Process.Start(new ProcessStartInfo(releasesPage) { UseShellExecute = true });
-                    });
-                }
-                catch (Exception ex)
-                {
-                    GuiDiag.LogError(nameof(CheckForUpdates), ex);
-                }
-            });
-        }
-
         private void GammaFixOn_Click(object sender, RoutedEventArgs e)
         {
             Cursor = System.Windows.Input.Cursors.Wait;
@@ -850,12 +788,9 @@ namespace DwmLutGUI
             if (_viewModel != null && _viewModel.IsBusy) return;
             _applyOnCooldown = true;
 
-            ApplyDiag.Mark();
-            ApplyDiag.Log("=== Apply_Click begin ===");
             try
             {
                 _viewModel.ReInject();
-                ApplyDiag.Log("ReInject returned, IsActive=" + _viewModel.IsActive);
                 if (_viewModel.IsActive)
                 {
                     StartCompositionBlockers();
@@ -864,16 +799,12 @@ namespace DwmLutGUI
                 {
                     CloseCompositionBlockers();
                 }
-                ApplyDiag.Log("blockers handled, active overlay count=" + _blockers.Count);
                 RedrawScreens();
-                ApplyDiag.Log("RedrawScreens returned");
             }
             catch (Exception x)
             {
-                ApplyDiag.Log("EXCEPTION: " + x.Message);
                 MessageBox.Show(x.Message);
             }
-            ApplyDiag.Log("=== Apply_Click end ===");
 
             Task.Run(() =>
             {
@@ -901,7 +832,6 @@ namespace DwmLutGUI
             // Position per monitor in TRUE physical pixels -- Screen.Bounds is anchored to the primary's
             // DPI and is wrong on mixed-DPI layouts, which made the old single union window miss monitors.
             var rects = GetPhysicalMonitorRects();
-            ApplyDiag.Log("RedrawScreens: " + rects.Count + " physical monitor(s)");
 
             var overlays = new List<OverlayWindow>();
             foreach (var r in rects)
@@ -910,8 +840,6 @@ namespace DwmLutGUI
                 overlay.Show();
                 overlay.PositionPhysical(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
                 overlays.Add(overlay);
-                ApplyDiag.Log("  repaint L" + r.Left + " T" + r.Top +
-                              " W" + (r.Right - r.Left) + " H" + (r.Bottom - r.Top));
             }
 
             if (overlays.Count == 0)   // enumeration failed -> old union fallback so we still redraw something
@@ -921,7 +849,6 @@ namespace DwmLutGUI
                 overlay.Show();
                 overlay.ForceTopmostNoActivate();
                 overlays.Add(overlay);
-                ApplyDiag.Log("  (fallback) union redraw L" + rect.Left + " T" + rect.Top + " W" + rect.Width + " H" + rect.Height);
             }
 
             Thread.Sleep(50);
@@ -929,7 +856,6 @@ namespace DwmLutGUI
             {
                 try { o.Close(); } catch { }
             }
-            ApplyDiag.Log("  redraw overlays shown ~50ms then closed");
         }
 
         // Called when LUTs become active: start watching for per-monitor fullscreen and maintain the
@@ -961,12 +887,16 @@ namespace DwmLutGUI
                 if (!string.IsNullOrEmpty(m.Position) && HasApplicableLut(m))
                     lutOrigins.Add(m.Position);
 
-            var fullscreen = new HashSet<string>();
+            var fullscreen = new Dictionary<string, IntPtr>();
             if (lutOrigins.Count > 0)
             {
                 IntPtr prevCtx = IntPtr.Zero;
                 var haveCtx = false;
-                try { prevCtx = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); haveCtx = true; }
+                try
+                {
+                    prevCtx = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                    haveCtx = prevCtx != IntPtr.Zero;
+                }
                 catch { /* pre-1607 Windows: fall back to the process default awareness */ }
                 try
                 {
@@ -977,20 +907,15 @@ namespace DwmLutGUI
 
                     // Fullscreen only matters on monitors whose LUT actually applies.
                     var lutRects = monitorRects.Where(r => lutOrigins.Contains(r.Left + "," + r.Top)).ToList();
-                    fullscreen = GetFullscreenMonitorOrigins(lutRects);
-
-                    // Desired overlays = applicable-LUT AND fullscreen.
-                    var desired = new Dictionary<string, RECT>();
+                    fullscreen = GetFullscreenTargets(lutRects, haveCtx);
+                    foreach (var key in _blockers.Keys.ToArray())
+                        if (!fullscreen.ContainsKey(key)) CloseBlocker(key);
                     foreach (var r in lutRects)
                     {
                         var key = r.Left + "," + r.Top;
-                        if (fullscreen.Contains(key)) desired[key] = r;
+                        if (fullscreen.TryGetValue(key, out var target))
+                            CheckBlocker(key, r, target);
                     }
-
-                    foreach (var key in _blockers.Keys.ToArray())      // remove ones no longer wanted
-                        if (!desired.ContainsKey(key)) CloseBlocker(key);
-                    foreach (var kv in desired)                        // add ones newly wanted
-                        if (!_blockers.ContainsKey(kv.Key)) CreateBlocker(kv.Key, kv.Value);
                 }
                 finally
                 {
@@ -1003,7 +928,7 @@ namespace DwmLutGUI
                 foreach (var key in _blockers.Keys.ToArray()) CloseBlocker(key);
             }
 
-            // Push a live Status onto every row (not just the ones that got a blocker).
+            // This status describes detected windows. Actual frame colors require a separate check.
             foreach (var m in _viewModel.Monitors)
                 m.Status = ComputeStatus(m, fullscreen);
         }
@@ -1015,14 +940,101 @@ namespace DwmLutGUI
 
         // Per-row Status label. Only called while the tool is active (RefreshCompositionBlockers returns
         // early otherwise, and CloseCompositionBlockers sets every row to "Inactive").
-        private static string ComputeStatus(MonitorData m, HashSet<string> fullscreenOrigins)
+        private static string ComputeStatus(MonitorData m, Dictionary<string, IntPtr> fullscreen)
         {
             if (!HasApplicableLut(m)) return "Inactive";
-            var fs = !string.IsNullOrEmpty(m.Position) && fullscreenOrigins.Contains(m.Position);
+            var fs = !string.IsNullOrEmpty(m.Position) && fullscreen.ContainsKey(m.Position);
             return fs ? "Active, fullscreen mode" : "Active, windowed mode";
         }
 
-        private void CreateBlocker(string key, RECT r)
+        // Compare only this pair. An unrelated topmost window on the editor monitor
+        // must never cause a raise. Bound the walk in case the desktop changes mid-scan.
+        private static bool? IsAboveTarget(IntPtr overlay, IntPtr target)
+        {
+            if (overlay == IntPtr.Zero || target == IntPtr.Zero) return null;
+            var h = GetTopWindow(IntPtr.Zero);
+            for (var i = 0; i < 256 && h != IntPtr.Zero; i++)
+            {
+                if (h == overlay) return true;
+                if (h == target) return false;
+                h = GetWindowInOrder(h, GW_HWNDNEXT);
+            }
+            return null;
+        }
+
+        private enum Problem { None, TargetChanged, Missing, Hidden, Cloaked, Bounds, Topmost, Behind }
+        private enum Repair { None, Place, Rebuild }
+
+        private static Problem CheckOverlay(bool targetChanged, bool missing, bool visible, bool cloaked,
+            bool wrongBounds, bool topmost, bool behind)
+        {
+            if (targetChanged) return Problem.TargetChanged;
+            if (missing) return Problem.Missing;
+            if (!visible) return Problem.Hidden;
+            if (cloaked) return Problem.Cloaked;
+            if (wrongBounds) return Problem.Bounds;
+            if (!topmost) return Problem.Topmost;
+            if (behind) return Problem.Behind;
+            return Problem.None;
+        }
+
+        // Give Windows time to settle. If a placement fails to hold, rebuild once,
+        // then stop until the window recovers or the target changes.
+        private static Repair ChooseRepair(Problem problem, int attempts, long now, long retryAt)
+        {
+            if (problem == Problem.None || now < retryAt) return Repair.None;
+            if (problem == Problem.TargetChanged) return Repair.Rebuild;
+            if (attempts >= 2) return Repair.None;
+            if (attempts > 0 || problem == Problem.Missing || problem == Problem.Cloaked)
+                return Repair.Rebuild;
+            return Repair.Place;
+        }
+
+        private void CheckBlocker(string key, RECT r, IntPtr target)
+        {
+            if (!_blockers.TryGetValue(key, out var b))
+            {
+                b = new Blocker { Target = target };
+                CreateBlocker(key, b, r);
+                return;
+            }
+
+            var hwnd = new WindowInteropHelper(b.Window).Handle;
+            var missing = hwnd == IntPtr.Zero;
+            var visible = !missing && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+            var cloaked = !missing && IsCloaked(hwnd);
+            var topmost = !missing && b.Window.HasTopmostStyle;
+            var actual = new RECT();
+            var known = !missing && GetWindowRect(hwnd, out actual);
+            var wrongBounds = known && (actual.Left != r.Left || actual.Top != r.Top ||
+                actual.Right != r.Right || actual.Bottom != r.Bottom);
+            var above = IsAboveTarget(hwnd, target);
+            var problem = CheckOverlay(target != b.Target, missing, visible, cloaked, wrongBounds, topmost, above == false);
+            var now = _blockerClock.ElapsedMilliseconds;
+            if (problem == Problem.None && known && above == true) b.Attempts = 0;
+            var action = ChooseRepair(problem, b.Attempts, now, b.RetryAt);
+
+            if (action == Repair.None) return;
+            b.RetryAt = now + 1200;
+            b.Attempts = problem == Problem.TargetChanged ? 0 : b.Attempts + 1;
+            if (action == Repair.Place)
+            {
+                PlaceBlocker(b.Window, r);
+                return;
+            }
+
+            // Replace only our own WPF window. No LUT reload, DWM restart or app activation.
+            if (!CloseBlocker(key)) return;
+            b.Target = target;
+            CreateBlocker(key, b, r);
+        }
+
+        private static void PlaceBlocker(OverlayWindow window, RECT r)
+        {
+            window.PositionBlockerPhysical(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+        }
+
+        private void CreateBlocker(string key, Blocker b, RECT r)
         {
             // Full-monitor, click-through, almost-transparent (non-zero alpha), topmost surface. A fully
             // transparent (Opacity=0) window may be optimized away and then does not block promotion; the
@@ -1035,33 +1047,38 @@ namespace DwmLutGUI
                 ShowActivated = false
             };
             overlay.Show();
-            overlay.PositionPhysical(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
-            _blockers[key] = overlay;
-            ApplyDiag.Log("blocker CREATED for monitor " + key + " (W" + (r.Right - r.Left) + " H" + (r.Bottom - r.Top) + ")");
+            b.Window = overlay;
+            _blockers[key] = b;
+            PlaceBlocker(overlay, r);
         }
 
-        private void CloseBlocker(string key)
+        private bool CloseBlocker(string key)
         {
-            if (_blockers.TryGetValue(key, out var overlay))
+            if (_blockers.TryGetValue(key, out var b))
             {
-                try { overlay.Close(); } catch { /* ignore stale windows */ }
+                try { b.Window.Close(); }
+                catch (Exception)
+                {
+                    // A second live window would double the tint and mask the fullscreen target.
+                    if (new WindowInteropHelper(b.Window).Handle != IntPtr.Zero) return false;
+                }
                 _blockers.Remove(key);
-                ApplyDiag.Log("blocker CLOSED for monitor " + key);
             }
+            return true;
         }
 
-        // Which of the given (LUT-active) monitors are currently covered by a fullscreen app: the topmost
-        // non-shell content window on the monitor spans the whole monitor. Per-monitor and foreground-
-        // independent. Our own overlays are excluded so they can never keep themselves alive.
-        private HashSet<string> GetFullscreenMonitorOrigins(List<RECT> monitorRects)
+        // The editor and its fullscreen output can be separate windows on adjacent monitors.
+        // Look past incidental overlaps, but keep the first substantial window decisive.
+        // Our own overlays must never keep themselves alive.
+        private Dictionary<string, IntPtr> GetFullscreenTargets(List<RECT> monitorRects, bool physicalCoordinates)
         {
-            var result = new HashSet<string>();
+            var result = new Dictionary<string, IntPtr>();
             if (monitorRects.Count == 0) return result;
 
             var ownHwnds = new HashSet<IntPtr>();
             foreach (var ov in _blockers.Values)
             {
-                var h = new WindowInteropHelper(ov).Handle;
+                var h = new WindowInteropHelper(ov.Window).Handle;
                 if (h != IntPtr.Zero) ownHwnds.Add(h);
             }
 
@@ -1078,20 +1095,25 @@ namespace DwmLutGUI
                 var cls = GetWindowClass(hwnd);
                 if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "Progman" || cls == "WorkerW")
                     return true;                                        // shell/taskbar/desktop, not content
-                if (!GetWindowRect(hwnd, out var wr)) return true;
-                if (wr.Right - wr.Left <= 0 || wr.Bottom - wr.Top <= 0) return true;
+                if (!GetWindowRect(hwnd, out var raw) || raw.Right <= raw.Left || raw.Bottom <= raw.Top)
+                    return true;
+
+                // Extended bounds exclude invisible resize borders and are always in physical pixels.
+                // Keep GetWindowRect as the fallback when the two coordinate systems may differ.
+                var wr = raw;
+                if (physicalCoordinates && DwmGetFrameBounds(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                        out var frame, RectBytes) == 0 && frame.Right > frame.Left && frame.Bottom > frame.Top)
+                    wr = frame;
 
                 for (var i = 0; i < monitorRects.Count; i++)
                 {
                     if (decided[i]) continue;
                     var m = monitorRects[i];
-                    if (!RectIntersects(wr, m)) continue;
+                    if (!SubstantialOverlap(wr, m)) continue;
 
-                    // Topmost content window on monitor i. If it covers the whole monitor, the monitor is
-                    // "fullscreen"; otherwise a windowed app is on top (DWM already composites -> no blocker).
                     decided[i] = true;
                     remaining--;
-                    if (RectCovers(wr, m)) result.Add(m.Left + "," + m.Top);
+                    if (RectCovers(wr, m)) result[m.Left + "," + m.Top] = hwnd;
                 }
                 return remaining > 0;
             }, IntPtr.Zero);
@@ -1099,8 +1121,17 @@ namespace DwmLutGUI
             return result;
         }
 
-        private static bool RectIntersects(RECT a, RECT b) =>
-            a.Left < b.Right && a.Right > b.Left && a.Top < b.Bottom && a.Bottom > b.Top;
+        // A sliver on a neighbouring display or a tiny helper should not veto the whole display.
+        // Use the area on THIS monitor. One percent is a heuristic for ignoring partial windows.
+        // Winning a fullscreen match still requires exact coverage on all four edges.
+        private static bool SubstantialOverlap(RECT win, RECT mon)
+        {
+            var width = Math.Min(win.Right, mon.Right) - Math.Max(win.Left, mon.Left);
+            var height = Math.Min(win.Bottom, mon.Bottom) - Math.Max(win.Top, mon.Top);
+            if (width <= 0 || height <= 0) return false;
+            var monitorArea = (long)(mon.Right - mon.Left) * (mon.Bottom - mon.Top);
+            return 100L * width * height >= monitorArea;
+        }
 
         private static bool RectCovers(RECT win, RECT mon) =>
             win.Left <= mon.Left && win.Top <= mon.Top && win.Right >= mon.Right && win.Bottom >= mon.Bottom;
@@ -1123,7 +1154,6 @@ namespace DwmLutGUI
             _blockerTimer?.Stop();
             foreach (var key in _blockers.Keys.ToArray())
                 CloseBlocker(key);
-            _blockers.Clear();
             foreach (var m in _viewModel.Monitors)   // nothing is being applied -> every row is Inactive
                 m.Status = "Inactive";
         }

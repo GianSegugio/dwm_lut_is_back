@@ -7,6 +7,7 @@ namespace DwmLutGUI
     public partial class OverlayWindow
     {
         private const int GWL_EXSTYLE = -20;
+        private const long WS_EX_TOPMOST = 0x00000008L;
         private const long WS_EX_TRANSPARENT = 0x00000020L;
         private const long WS_EX_TOOLWINDOW = 0x00000080L;
         private const long WS_EX_NOACTIVATE = 0x08000000L;
@@ -16,6 +17,7 @@ namespace DwmLutGUI
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint SWP_NOOWNERZORDER = 0x0200;
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr", SetLastError = true)]
         private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
@@ -59,6 +61,26 @@ namespace DwmLutGUI
             var hwnd = new WindowInteropHelper(this).Handle;
             if (hwnd == IntPtr.Zero) return;
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+
+        internal bool HasTopmostStyle
+        {
+            get
+            {
+                var hwnd = new WindowInteropHelper(this).Handle;
+                return hwnd != IntPtr.Zero && (GetWindowLongPtr64(hwnd, GWL_EXSTYLE).ToInt64() & WS_EX_TOPMOST) != 0;
+            }
+        }
+
+        // Only move our own overlay. HWND_TOP raises it within the topmost group if it
+        // already belongs to that group. HWND_TOPMOST restores membership if it was lost.
+        internal void PositionBlockerPhysical(int x, int y, int width, int height)
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            var insertAfter = HasTopmostStyle ? IntPtr.Zero : HWND_TOPMOST;
+            SetWindowPos(hwnd, insertAfter, x, y, width, height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         }
     }
 }

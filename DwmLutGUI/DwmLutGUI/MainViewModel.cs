@@ -16,6 +16,7 @@ namespace DwmLutGUI
     internal class MainViewModel : INotifyPropertyChanged
     {
         public event PropertyChangedEventHandler PropertyChanged;
+        public UpdateChecks Updates { get; } = new UpdateChecks();
 
         private string _activeText;
         private bool? _lutStatus;
@@ -125,8 +126,10 @@ namespace DwmLutGUI
                     return true;
                 });
 
-                // Appearance is independent of the snapshot used to compare active LUT settings.
+                // GUI preferences and check times do not change the active LUT.
                 xElem.Attribute(GuiConfig.ThemeAttribute)?.Remove();
+                xElem.Attribute(UpdateChecks.FrequencyAttribute)?.Remove();
+                xElem.Attribute(UpdateChecks.LastCheckAttribute)?.Remove();
                 _lastConfig = xElem;
                 UpdateConfigChanged();
                 UpdateActiveStatus();
@@ -833,6 +836,9 @@ namespace DwmLutGUI
             {
                 GuiDiag.LogError("DispatcherTimer_Tick/RefreshGammaGating", ex);
             }
+
+            // Reuse the status timer, including after sleep or while the GUI is in the tray.
+            Updates.CheckIfDue();
         }
 
         private void OnPropertyChanged([CallerMemberName] string name = null)

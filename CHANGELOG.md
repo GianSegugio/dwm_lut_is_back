@@ -8,6 +8,24 @@ This version of DwmLut is tuned for the `dwmcore.dll` builds listed in [SUPPORTE
 ---
 ---
 
+## v1.2.6
+
+### Fullscreen LUTs
+
+- Fixed an issue where opening a tool window on one monitor could leave a fullscreen output on another monitor without LUT correction.
+- Fixed overlays that covered only part of a monitor. The GUI now checks the overlay’s position and size against the monitor’s physical bounds and corrects any mismatch.
+- Improved fullscreen detection on adjacent displays. The GUI uses visible window bounds when available and ignores overlaps smaller than 1% of the monitor’s area.
+- Added automatic recovery when the fullscreen window changes or the overlay becomes hidden, loses its topmost state or needs to be recreated. The GUI limits repeated repair attempts and avoids creating duplicate overlays.
+- Fullscreen monitoring now resumes automatically when DwmLutGUI starts with a LUT already active.
+
+### GUI and updates
+
+- Added **Updates check**. Choose **Never**, **At launch**, **Once a day** or **Once a week**. The default is **Never** for both new and existing installations.
+- Daily and weekly checks continue while DwmLutGUI runs in the tray. The GUI saves the frequency and last check time in `config.xml` so restarting the app or Windows preserves the interval.
+
+---
+---
+
 ## v1.2.5
 
 ### Windows sign-in
@@ -440,4 +458,4 @@ Windows composites SDR content into the HDR (scRGB) space using the **piecewise 
 
 ---
 
-*Last updated: 19 December 2026*
+*Last updated: 21 December 2026*

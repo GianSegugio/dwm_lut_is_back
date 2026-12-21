@@ -96,6 +96,7 @@
     <Compile Include="GuiConfig.cs" />
     <Compile Include="SharedFileLock.cs" />
     <Compile Include="ThemeSettings.cs" />
+    <Compile Include="UpdateChecks.cs" />
     <Page Include="Themes\Dark.xaml" />
     <Page Include="Themes\Light.xaml" />
     <Page Include="AboutWindow.xaml" />

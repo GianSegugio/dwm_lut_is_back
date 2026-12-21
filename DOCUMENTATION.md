@@ -33,6 +33,7 @@ A WPF application used to configure and monitor the LUT and HDR gamma correction
 - **Display naming**: Monitor names come from each display's EDID. Internal laptop panels commonly ship an EDID with no product-name descriptor, so they are labelled **"Internal Display"** (detected from the connection type) rather than shown blank; other displays with no EDID name fall back to `???`.
 - **Windows sign-in:** **LUT apply on startup** and **HDR gamma fix on startup** share one scheduled task for the current Windows account. The GUI reads both settings from Task Scheduler. With a fresh configuration, the GUI offers LUT startup the first time you open the window, even if no LUT is selected.
 - **Appearance:** the GUI can follow the Windows app color setting or use a fixed dark or light theme.
+- **Updates check:** lets you choose how often the GUI checks GitHub for a new release. The selector defaults to **Never**.
 - **DLL Injection**: Automates the `CreateRemoteThread` injection process into `dwm.exe`.
 - **System tray:** Right-click the icon to check both corrections, control LUTs and HDR gamma separately, or turn off either or both before exiting.
 - **Advanced-colour awareness**: Detects each display's current advanced-colour mode — **SDR**, **WCG** or **HDR** — shows it in the monitor list's **Mode** row, and warns if you assign a LUT that can't apply in that mode (e.g. an SDR LUT to an HDR display). A LUT is applied only when its type matches the display's mode (see *HDR / SDR LUT selection*). WCG appears when Windows' Auto Color Management puts an ordinary SDR display into advanced colour; it is not HDR, though it uses the same FP16 composition path and therefore the same LUT slot.
@@ -54,6 +55,7 @@ A WPF application used to configure and monitor the LUT and HDR gamma correction
 - `DwmLutGUI/DesktopReadyDelay.cs`: Waits for a continuous interval on the unlocked, input-ready local desktop.
 - `DwmLutGUI/GuiConfig.cs`: Reads and updates the shared `config.xml` file.
 - `DwmLutGUI/ThemeSettings.cs`: Selects the palette and updates open windows. The palettes are in `DwmLutGUI/Themes/Dark.xaml` and `DwmLutGUI/Themes/Light.xaml`.
+- `DwmLutGUI/UpdateChecks.cs` manages the update schedule, checks the latest GitHub release and prompts the user when a newer version is available.
 
 ---
 
@@ -76,10 +78,14 @@ Several finer-grained suppression functions (`CWindowContext`/`CCompSwapChain`/`
 On 25H2, `COverlayContext::OverlaysEnabled` is hooked through a small **register-preserving assembly thunk** rather than a direct C++ detour. DWM's `COverlayContext::OverlayPlaneInfo::IsDFlipOnMPO` dereferences `r8` after calling `OverlaysEnabled` and relies on it surviving the call (interprocedural register allocation, since the real callee only touches `rcx`/`al`); a plain detour clobbers `r8` and crashes DWM during fullscreen-overlay evaluation. The thunk (`OverlaysEnabled_thunk`) saves/restores `rcx`/`rdx`/`r8`–`r11` around the hook. Its use is selected per build by the `overlaysEnabledThunk` `DwmProfile` flag; older Windows versions use the C++ hook directly.
 
 ### Fullscreen LUT via a composition-blocker overlay
-A LUT is only applied while DWM composites a surface. Fullscreen/borderless apps are often promoted to IndependentFlip (direct scanout) or a hardware overlay plane, bypassing composition. The GUI counters this from user space: while LUTs are active it watches (~400 ms poll) for a fullscreen app covering an applicable-LUT monitor and, when found, places a full-monitor, click-through, no-activate, almost-invisible (1/255-alpha) topmost window over it. That is "something composited on top", which disqualifies the output from IndependentFlip / overlay promotion and forces composition, so the LUT applies. 
-The overlay exists only while fullscreen is detected and is removed as soon as it isn't. Overlays are positioned in true physical pixels (`EnumDisplayMonitors` + `SetWindowPos` under a Per-Monitor-v2 DPI context enumerated off the UI thread) so coverage is exact on mixed-DPI layouts.
+DwmLut applies the LUT while Desktop Window Manager (DWM) composites the output. Fullscreen/borderless apps are often promoted to IndependentFlip (direct scanout) or a hardware overlay plane, bypassing composition. To keep fullscreen and borderless content in composition, the GUI places a nearly transparent, click-through overlay (1/255 alpha) over each fullscreen monitor with a LUT assigned for its current display mode.
+Every 400 ms, the GUI checks each eligible monitor for a fullscreen window. It uses DWM’s visible frame bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`) to exclude invisible resize borders that can extend onto an adjacent display. If the GUI cannot obtain a per-monitor DPI context or valid frame bounds, it falls back to `GetWindowRect`.
+The GUI skips windows that overlap less than 1% of the monitor’s area. The first remaining eligible window must cover all four edges of the monitor to qualify as fullscreen. The GUI removes the overlay when the monitor no longer qualifies.
+The GUI tracks the fullscreen window handle (`HWND`) for each monitor. On every scan it checks the overlay’s visibility, physical bounds, topmost state and position in the window stacking order (Z-order) relative to that window. An overlay can still be marked topmost while sitting behind the fullscreen window.
+If the overlay falls behind the fullscreen window or covers the wrong area, the GUI uses `SetWindowPos` to restore its position and size without taking focus or reloading the LUT. A brief loss of correction may be visible until the next scan.
+The GUI can recreate the overlay if the fullscreen window changes, the overlay is missing or cloaked, or repositioning fails to hold. For a persistent fault on the same window, it limits recovery to two attempts at least 1.2 seconds apart. If the previous overlay is still open after a failed close, the GUI avoids creating a duplicate.
+**Active, fullscreen mode** indicates that the GUI detected a fullscreen window and a matching LUT assignment. The GUI cannot verify the colors of individual frames.
 Costs and limits: forcing composition disables IndependentFlip's efficiency for that surface (some added latency/power); the ~1/255-alpha overlay tints the covered monitor by ~0.4% (sub-perceptible but non-zero, before the LUT); a topmost overlay over a game may be flagged by anti-cheat; and **exclusive-fullscreen** apps bypass DWM (and the overlay) entirely and cannot be reached, use an in-game overlay (e.g. ImGui) for those.
-
 
 ### Multi-GPU Resource Model
 Rendering resources are split into two levels:
@@ -312,8 +318,10 @@ Enabling HDR startup displays a **Yes / No** warning about the DWM restart, poss
 | LUT toggle hotkey | `lut_toggle` on the same XML root | Defaults to `None`. A valid saved key is restored. |
 | First-run LUT question | `autostart_asked` on the same XML root | Records whether the user has answered. Task Scheduler supplies the actual enabled/disabled states. |
 | HDR gamma target | `HKCU\Software\DwmLutGUI\TargetGamma` | Remembers the selected `2.2`, `2.4` or `2.6` for the account. The default is `2.4`. |
+| Updates check | `updates_check` on the same XML root | Accepts `Never`, `At launch`, `Once a day` or `Once a week`. A missing or unrecognized value defaults to `Never`, including on upgrades. |
+| Last update check | `last_update_check_utc` on the same XML root | Records the time of the last attempt in UTC. Daily and weekly checks use this timestamp across restarts. |
 
-Users running `DwmLutGUI.exe` from the same directory share `config.xml`, including LUT assignments, the theme, the hotkey and the answer to the first-run question. The gamma target and sign-in options are per Windows account.
+Users running `DwmLutGUI.exe` from the same directory share `config.xml`, including LUT assignments, the theme, the hotkey, the answer to the first-run question, the update frequency and the last check time. The gamma target and sign-in options are per Windows account.
 
 Two locks coordinate file access across sessions. One protects `config.xml`. The other protects temporary files while the GUI applies, disables or restores LUTs. Each lock has a 30-second timeout.
 
@@ -321,7 +329,15 @@ If two sessions edit the same configuration, saving older monitor settings in on
 
 Changing the theme updates the main and About windows immediately and preserves the monitor assignments in the XML. Theme changes do not mark a LUT as changed. The bottom status bar reports each correction as `active`, `inactive` or `unknown`, for example `LUT inactive | HDR gamma fix active`. A `(changed)` marker beside an active LUT means its settings can be reapplied.
 
-The GUI checks GitHub’s `/repos/GianSegugio/dwm_lut_is_back/releases/latest` endpoint at launch. It compares the numeric part of `tag_name` with the executable’s assembly version (`1.2.5.0` in this release). Tags may start with `v` or `V` and may have an underscore suffix. Only a higher, parseable version triggers the update prompt. **Yes** opens the [releases page](https://github.com/GianSegugio/dwm_lut_is_back/releases) for manual download.
+The GUI saves the selection immediately. If saving fails, the GUI warns you and uses the selection for the current session. Changing the frequency or recording a check does not trigger the LUT’s `(changed)` marker.
+
+**Never** disables automatic checks and cancels any request in progress. **At launch** checks once each time the GUI starts, including when it starts minimized. Restoring the window from the tray does not trigger another check.
+
+**Once a day** checks every 24 hours and **Once a week** every 7 days. Both continue while the GUI runs in the tray. If the GUI was closed when a check became due, it checks once at the next launch. A missing, invalid or future timestamp makes a periodic check due immediately.
+
+The GUI uses the configuration lock to read and update the timestamp before contacting GitHub. This prevents duplicate periodic checks across Windows sessions sharing the same file. Failed requests count toward the interval.
+
+When a check is due, the GUI requests GitHub’s `/repos/GianSegugio/dwm_lut_is_back/releases/latest` endpoint. It compares the numeric part of `tag_name` with the executable’s assembly version. Tags may start with `v` or `V` and may have an underscore suffix. Only a higher, parseable version triggers the update prompt. **Yes** opens the [releases page](https://github.com/GianSegugio/dwm_lut_is_back/releases) for manual download.
 
 ## System tray
 
@@ -415,4 +431,4 @@ The launcher allows up to 60 seconds for forwarding. If the first process exits 
 
 ---
 
-*Last updated: 19 December 2026*
+*Last updated: 21 December 2026*

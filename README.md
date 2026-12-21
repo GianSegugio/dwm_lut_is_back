@@ -33,6 +33,7 @@ Right now it should work on 20H2, 21H1, 21H2, 22H2, 23H2, 24H2, 25H2 builds >= 2
 - **MPO / DirectFlip Management**: Automated `OverlayTestMode` handling for *windowed -> borderless -> direct-fullscreen-composition* transitions, plus a **composition-blocker overlay** that (only when a fullscreen app is detected on a monitor with an applicable LUT) forces that display to composite so the LUT applies to fullscreen/borderless apps that would otherwise IndependentFlip. Per-monitor, DPI-correct, and removed as soon as fullscreen ends. In summary, LUTs apply to composited surfaces (windowed apps, most fullscreen video, and legacy fullscreen games). **Fullscreen or borderless games that DWM promotes to IndependentFlip (direct scanout) bypass composition and will not show the LUT**; this is a DWM limitation with no compositor-side hook on 25H2. For those, an in-game overlay such as [ImGui](https://github.com/ocornut/imgui) is the right approach.
 - **SDR-in-HDR gamma fix**: In HDR mode Windows maps SDR content with the piecewise sRGB curve rather than the pure gamma curve content is actually graded against, which lifts blacks and washes it out — with no Windows setting to change it. An optional **On / Off** control patches DWM's own SDR-to-HDR conversion shaders to a pure gamma curve of your choice (2.2 / 2.4 / 2.6, default 2.4), correcting SDR content while leaving **native HDR content untouched**. It is independent of the LUT, so correctly-mapped SDR and a calibrated HDR display work at the same time. Toggling it restarts DWM and can briefly blank the screen. The correction runs in memory and leaves `dwmcore.dll` on disk unchanged.
 - **Improved UI**: A comprehensive monitor table — properties are labelled rows, each monitor is a self-contained column — with per-monitor SDR/HDR LUT dropdowns and Browse / Next / Clear actions, a live per-monitor Status (inactive / active windowed / active fullscreen), a per-display Mode (SDR / WCG / HDR), a global Apply/Disable hotkey, autostart toggles, and a tooltip on every control explaining what it does. The UI supports **Dark** and **Light** themes.
+- **Optional update checks**: notify you when a newer release is available on GitHub.
 - **Enhanced .cube Parser**: Support for DisplayCAL generated LUTs, including negative values and floating-point data.
 
 ## Usage
@@ -83,4 +84,4 @@ Third-party components keep their own terms, reproduced in full in [LICENSE-THIR
 
 ---
 
-*Last updated: 19 December 2026*
+*Last updated: 21 December 2026*
