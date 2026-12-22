@@ -41,6 +41,7 @@ namespace DwmLutGUI
             public IntPtr Target;
             public int Attempts;
             public long RetryAt;
+            public bool InitialBoundsPending;
         }
 
         private readonly Dictionary<string, Blocker> _blockers = new Dictionary<string, Blocker>();
@@ -963,7 +964,7 @@ namespace DwmLutGUI
         }
 
         private enum Problem { None, TargetChanged, Missing, Hidden, Cloaked, Bounds, Topmost, Behind }
-        private enum Repair { None, Place, Rebuild }
+        private enum Repair { None, Place, Rebuild, InitialFit }
 
         private static Problem CheckOverlay(bool targetChanged, bool missing, bool visible, bool cloaked,
             bool wrongBounds, bool topmost, bool behind)
@@ -978,10 +979,12 @@ namespace DwmLutGUI
             return Problem.None;
         }
 
-        // Give Windows time to settle. If a placement fails to hold, rebuild once,
-        // then stop until the window recovers or the target changes.
-        private static Repair ChooseRepair(Problem problem, int attempts, long now, long retryAt)
+        // Each new overlay can need one correction after its first layout, even
+        // when the previous window used the last repair attempt. Keep the existing
+        // retry limit and cooldown for persistent faults on this fullscreen target.
+        private static Repair ChooseRepair(Problem problem, int attempts, long now, long retryAt, bool initialCheck)
         {
+            if (initialCheck && problem == Problem.Bounds) return Repair.InitialFit;
             if (problem == Problem.None || now < retryAt) return Repair.None;
             if (problem == Problem.TargetChanged) return Repair.Rebuild;
             if (attempts >= 2) return Repair.None;
@@ -1012,12 +1015,18 @@ namespace DwmLutGUI
             var problem = CheckOverlay(target != b.Target, missing, visible, cloaked, wrongBounds, topmost, above == false);
             var now = _blockerClock.ElapsedMilliseconds;
             if (problem == Problem.None && known && above == true) b.Attempts = 0;
-            var action = ChooseRepair(problem, b.Attempts, now, b.RetryAt);
+            // Consume the check even if the first usable rectangle is already correct.
+            var initialCheck = b.InitialBoundsPending && known && visible && !cloaked && target == b.Target;
+            if (initialCheck) b.InitialBoundsPending = false;
+            var action = ChooseRepair(problem, b.Attempts, now, b.RetryAt, initialCheck);
 
             if (action == Repair.None) return;
-            b.RetryAt = now + 1200;
-            b.Attempts = problem == Problem.TargetChanged ? 0 : b.Attempts + 1;
-            if (action == Repair.Place)
+            if (action != Repair.InitialFit)
+            {
+                b.RetryAt = now + 1200;
+                b.Attempts = problem == Problem.TargetChanged ? 0 : b.Attempts + 1;
+            }
+            if (action == Repair.Place || action == Repair.InitialFit)
             {
                 PlaceBlocker(b.Window, r);
                 return;
@@ -1048,6 +1057,7 @@ namespace DwmLutGUI
             };
             overlay.Show();
             b.Window = overlay;
+            b.InitialBoundsPending = true;
             _blockers[key] = b;
             PlaceBlocker(overlay, r);
         }
